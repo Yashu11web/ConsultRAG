@@ -1,0 +1,137 @@
+"use client";
+import { Suspense, useEffect, useState } from "react";
+import { useRouter, useSearchParams } from "next/navigation";
+import { Play, Sparkles } from "lucide-react";
+import { api } from "@/lib/api";
+import type { DocumentRow } from "@/lib/types";
+import { RunView } from "@/components/run-view";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent } from "@/components/ui/card";
+import { Input, Label, Select, Textarea } from "@/components/ui/input";
+import { ErrorBox, PageHeader, Spinner } from "@/components/ui/misc";
+
+const EXAMPLES = [
+  "Compare Northwind and Aurora financial performance and risks over the last three years.",
+  "What are Cobalt Energy's principal risks and how does its strategy address them?",
+  "Which company grew revenue fastest, and what drove it?",
+  "What sector trends affect logistics margins, and how exposed is Aurora?",
+];
+
+function Studio() {
+  const router = useRouter();
+  const params = useSearchParams();
+  const runId = params.get("run");
+  const [docs, setDocs] = useState<DocumentRow[]>([]);
+  const [query, setQuery] = useState("");
+  const [selectedDocs, setSelectedDocs] = useState<string[]>([]);
+  const [companies, setCompanies] = useState<string[]>([]);
+  const [retrieval, setRetrieval] = useState("hybrid_rerank");
+  const [topK, setTopK] = useState(6);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+
+  useEffect(() => {
+    api.documents().then((d) => setDocs(d.filter((x) => x.status === "indexed"))).catch((e) => setErr(e.message));
+  }, []);
+  const allCompanies = [...new Set(docs.map((d) => d.company).filter(Boolean))] as string[];
+
+  const toggle = (list: string[], set: (v: string[]) => void, v: string) =>
+    set(list.includes(v) ? list.filter((x) => x !== v) : [...list, v]);
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (query.trim().length < 3) return setErr("Enter a research question.");
+    setBusy(true);
+    setErr(null);
+    try {
+      const { run_id } = await api.startResearch({
+        query: query.trim(),
+        document_ids: selectedDocs.length ? selectedDocs : undefined,
+        companies: companies.length ? companies : undefined,
+        retrieval,
+        top_k: topK,
+      });
+      router.push(`/research?run=${run_id}`);
+    } catch (e) {
+      setErr((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <>
+      <PageHeader title="Research Studio" description="Ask a business question. Planner, researchers, analyst, verifier and reporter agents answer it from your documents with page-level citations." />
+      <Card className="mb-6">
+        <CardContent className="pt-5">
+          <form onSubmit={submit} className="space-y-4">
+            <Textarea value={query} onChange={(e) => setQuery(e.target.value)} placeholder="e.g. Compare the financial performance, risks and strategy of Northwind and Aurora over the last three years." aria-label="Research question" />
+            <div className="flex flex-wrap gap-2">
+              {EXAMPLES.map((q) => (
+                <button type="button" key={q} onClick={() => setQuery(q)} className="flex items-center gap-1 rounded-full border px-2.5 py-1 text-xs text-muted-foreground hover:bg-muted hover:text-foreground">
+                  <Sparkles className="size-3" /> {q.length > 60 ? q.slice(0, 58) + "…" : q}
+                </button>
+              ))}
+            </div>
+            <details className="rounded-md border p-3 text-sm">
+              <summary className="cursor-pointer text-sm font-medium">Filters & retrieval settings</summary>
+              <div className="mt-3 grid gap-4 md:grid-cols-2">
+                <div className="space-y-1">
+                  <Label>Retrieval method</Label>
+                  <Select value={retrieval} onChange={(e) => setRetrieval(e.target.value)}>
+                    <option value="hybrid_rerank">Hybrid (BM25 + dense, RRF) + cross-encoder rerank</option>
+                    <option value="hybrid">Hybrid (BM25 + dense, RRF)</option>
+                    <option value="dense">Dense vectors only</option>
+                    <option value="bm25">BM25 keyword only</option>
+                  </Select>
+                </div>
+                <div className="space-y-1">
+                  <Label>Passages per research task (top-K)</Label>
+                  <Input type="number" min={1} max={30} value={topK} onChange={(e) => setTopK(Number(e.target.value) || 6)} />
+                </div>
+                {allCompanies.length > 0 && (
+                  <div className="space-y-1">
+                    <Label>Restrict to companies</Label>
+                    <div className="flex flex-wrap gap-2">
+                      {allCompanies.map((c) => (
+                        <label key={c} className="flex items-center gap-1.5 text-xs">
+                          <input type="checkbox" checked={companies.includes(c)} onChange={() => toggle(companies, setCompanies, c)} /> {c}
+                        </label>
+                      ))}
+                    </div>
+                  </div>
+                )}
+                {docs.length > 0 && (
+                  <div className="space-y-1">
+                    <Label>Restrict to documents</Label>
+                    <div className="flex max-h-28 flex-col gap-1 overflow-y-auto">
+                      {docs.map((d) => (
+                        <label key={d.id} className="flex items-center gap-1.5 text-xs">
+                          <input type="checkbox" checked={selectedDocs.includes(d.id)} onChange={() => toggle(selectedDocs, setSelectedDocs, d.id)} /> {d.name}
+                        </label>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </details>
+            {err && <ErrorBox message={err} />}
+            <div className="flex items-center justify-between gap-3">
+              <p className="text-xs text-muted-foreground">{docs.length} indexed document(s) available</p>
+              <Button type="submit" disabled={busy || !docs.length}>{busy ? <Spinner /> : <Play />} Run research</Button>
+            </div>
+          </form>
+        </CardContent>
+      </Card>
+      {runId && <RunView runId={runId} />}
+    </>
+  );
+}
+
+export default function ResearchPage() {
+  return (
+    <Suspense fallback={<Spinner />}>
+      <Studio />
+    </Suspense>
+  );
+}
