@@ -141,3 +141,17 @@ def test_llm_report_failure_falls_back_to_templates():
             raise LLMError("timeout")
     r = _report(Dead(), "llm")
     assert r["narrative"]["source"] == "template_fallback" and r["recommendations"]["source"] == "heuristic"
+
+
+def test_company_label_follows_cited_claims():
+    other = claim("C3", "Aurora reported Revenue of 918.7 USD million in FY2025.")
+    other = other.model_copy(update={"company": "Aurora Logistics Ltd"})
+    ok = OK + [other]
+    tmpl = reporter.template_narrative(ok, ["Northwind Retail Group"], [], "t")
+    payload = {"executive_summary": {"text": "Both grew.", "claim_ids": ["C1"]},
+               "company_comparison": [{"company": "Northwind Retail Group",
+                                       "text": "Aurora reached 918.7 while Northwind grew 13.2%.", "claim_ids": ["C1", "C3"]}],
+               "revenue_profitability": {"text": "Revenue rose 13.2%.", "claim_ids": ["C1"]},
+               "risk_analysis": {"text": "Wage inflation is a risk.", "claim_ids": ["C2"]}}
+    sections, _ = reporter.llm_narrative(Writer(payload), None, "q", ok, "", tmpl)
+    assert sections["company_comparison"][0]["company"] == "Aurora Logistics Ltd & Northwind Retail Group"

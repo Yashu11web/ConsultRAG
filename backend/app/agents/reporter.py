@@ -161,7 +161,13 @@ def llm_narrative(llm: LLMProvider, usage: Usage | None, query: str, ok_claims: 
         return _section(s.text.strip(), ids, by_id, "llm", **extra)
 
     sections["executive_summary"] = accept("executive_summary", raw.executive_summary, template["executive_summary"])
-    comp = [x for x in (accept("company_comparison", c, None, company=c.company) for c in raw.company_comparison) if x]
+    def company_label(c) -> str:
+        # the label comes from the claims the block cites, not from the model's wording
+        ids, _ = repair_citations(c.text, c.claim_ids, by_id)
+        cos = sorted({by_id[i].company for i in ids if i in by_id and by_id[i].company})
+        return " & ".join(cos) if cos else c.company
+    comp = [x for x in (accept("company_comparison", c, None, company=company_label(c))
+                        for c in raw.company_comparison) if x]
     sections["company_comparison"] = comp or template["company_comparison"]
     for key in ("revenue_profitability", "risk_analysis", "growth_strategies"):
         sections[key] = accept(key, getattr(raw, key), template[key])
@@ -183,7 +189,9 @@ def build_report(query: str, plan: ResearchPlan, analysis: Analysis, verificatio
         ch = reason.get(c.claim_id)
         return {"claim_id": c.claim_id, "text": c.text, "kind": c.kind, "kind_label": KIND_LABEL[c.kind],
                 "topic": c.topic, "company": c.company, "evidence_ids": c.evidence_ids,
-                "verification": {"method": ch.method, "reason": ch.reason, "score": ch.score} if ch else None}
+                "origin": c.origin,
+                "verification": {"method": ch.method, "reason": ch.reason, "score": ch.score,
+                                 "llm_verdict": ch.llm_verdict, "llm_reason": ch.llm_reason} if ch else None}
 
     findings = defaultdict(list)
     for c in ok_claims:

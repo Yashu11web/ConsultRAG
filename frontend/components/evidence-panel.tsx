@@ -21,6 +21,7 @@ export function EvidenceViewer({ evidence, onClose }: { evidence: Evidence; onCl
             {evidence.section && <span>· {evidence.section}</span>}
             {evidence.company && <span>· {evidence.company}</span>}
             <span>· {evidence.retrieval_method} score {evidence.score.toFixed(3)}</span>
+            {evidence.retrieved_by && <span>· {evidence.retrieved_by === "baseline" ? "baseline retrieval" : `LLM-requested ${evidence.retrieved_by}`}</span>}
           </div>
         </div>
         <div className="flex gap-1">
@@ -70,6 +71,11 @@ export function EvidenceList({
               <span className="ml-auto shrink-0 font-mono text-[10px] text-muted-foreground">{e.score.toFixed(3)}</span>
             </div>
             <p className="mt-1 line-clamp-2 text-xs text-muted-foreground">{e.text}</p>
+            {e.retrieved_by && e.retrieved_by !== "baseline" && (
+              <p className="mt-1 truncate font-mono text-[10px] text-primary" title="Requested by the LLM researcher, executed by Python">
+                LLM-requested: {e.retrieved_by}
+              </p>
+            )}
           </button>
         </li>
       ))}

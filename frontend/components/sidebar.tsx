@@ -7,7 +7,7 @@ import {
   Activity, BarChart3, FileText, FlaskConical, History, LayoutDashboard, Menu, Moon, Search, Settings, Sun, X,
 } from "lucide-react";
 import { api } from "@/lib/api";
-import type { Mode } from "@/lib/types";
+import type { LLMStatus, Mode } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 
@@ -21,14 +21,29 @@ const NAV = [
   { href: "/settings", label: "Settings", icon: Settings },
 ];
 
-export function ModeBadge({ mode }: { mode: Mode | null }) {
+export function ModeBadge({ mode, model }: { mode: Mode | null; model?: string | null }) {
   if (!mode) return <Badge variant="outline">connecting…</Badge>;
   return mode === "llm" ? (
-    <Badge variant="success">LLM mode</Badge>
-  ) : (
-    <Badge variant="warning" title="No LLM key configured: deterministic extraction, no generated text">
-      Extractive demo mode
+    <Badge variant="success" title="Agents call the local LLM; deterministic checks still run">
+      Local LLM mode{model ? ` · ${model}` : ""}
     </Badge>
+  ) : (
+    <Badge variant="warning" title="Rule-based agents: deterministic extraction, no model calls, no generated text">
+      Deterministic mode
+    </Badge>
+  );
+}
+
+/** Small status line for the configured LLM: green = reachable and model pulled. */
+export function LLMHealthDot({ status }: { status: LLMStatus | null }) {
+  if (!status || !status.llm_configured) return null;
+  const h = status.health;
+  const ok = status.llm_available && (h?.checked ? h.reachable && h.model_available : true);
+  return (
+    <div className="flex items-center gap-1.5 px-1 text-[11px] text-muted-foreground" title={h?.error ?? undefined}>
+      <span className={cn("size-2 rounded-full", ok ? "bg-success" : "bg-destructive")} />
+      {status.provider} · {status.model} {ok ? (h?.checked ? "ready" : "configured") : "unavailable"}
+    </div>
   );
 }
 
@@ -36,6 +51,7 @@ export function Sidebar() {
   const pathname = usePathname();
   const { resolvedTheme, setTheme } = useTheme();
   const [mode, setMode] = useState<Mode | null>(null);
+  const [llm, setLlm] = useState<LLMStatus | null>(null);
   const [offline, setOffline] = useState(false);
   const [open, setOpen] = useState(false);
   const [mounted, setMounted] = useState(false);
@@ -43,6 +59,7 @@ export function Sidebar() {
   useEffect(() => {
     setMounted(true);
     api.settings().then((s) => setMode(s.mode)).catch(() => setOffline(true));
+    api.llmStatus().then(setLlm).catch(() => undefined);
   }, []);
   useEffect(() => setOpen(false), [pathname]);
 
@@ -70,7 +87,7 @@ export function Sidebar() {
   const footer = (
     <div className="mt-auto space-y-3 border-t pt-4">
       <div className="flex items-center justify-between px-1">
-        {offline ? <Badge variant="destructive">API offline</Badge> : <ModeBadge mode={mode} />}
+        {offline ? <Badge variant="destructive">API offline</Badge> : <ModeBadge mode={mode} model={llm?.model} />}
         <button
           aria-label="Toggle theme"
           className="rounded-md p-1.5 text-muted-foreground hover:bg-muted"
@@ -79,6 +96,7 @@ export function Sidebar() {
           {mounted && resolvedTheme === "dark" ? <Sun className="size-4" /> : <Moon className="size-4" />}
         </button>
       </div>
+      <LLMHealthDot status={llm} />
     </div>
   );
 
