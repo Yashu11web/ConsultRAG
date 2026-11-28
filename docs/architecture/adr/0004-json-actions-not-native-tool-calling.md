@@ -1,0 +1,5 @@
+# ADR-0004 — JSON action planning instead of native tool calling
+**Context.** The researcher lets the LLM choose additional retrievals. Ollama supports native tool calling for some models, but behaviour varies by model and template, and hosted providers each use a different format.
+**Decision.** The model returns a schema-constrained `ResearchStep`: a checklist of what the task needs (`found` true/false), what is missing, and at most 3 `ToolCall` objects (a flat JSON with a fixed `tool` enum). Python validates each call against the task scope and executes it. The verdict (sufficient / missing) is **derived from the checklist in Python**, because a bare yes/no proved too lenient for qwen3:4b.
+**Alternatives.** Native tool calling (provider-specific; harder to validate before execution); a free agent loop (unbounded cost and latency).
+**Consequences.** It is bounded and auditable: `RESEARCHER_LLM_ROUNDS` (default 1), at most 3 calls per round, `k` in [3, 10], and the extra passages capped. Every proposal is logged as executed or rejected with a reason. The LLM never executes anything itself.

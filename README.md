@@ -1,337 +1,258 @@
 # ConsultRAG
 
-**A multi-agent RAG platform for business and financial research.** Upload annual reports and industry studies, ask a consulting-style question, and five cooperating agents plan the research, retrieve evidence in parallel, analyse it, verify every claim against its source passage, and write a cited report you can export to PDF or Markdown.
+**A multi-agent RAG research assistant for business documents that runs fully local.** Upload annual reports and industry studies and ask a consulting-style question. A LangGraph workflow then:
 
-![Python](https://img.shields.io/badge/Python-3.12+-3776AB) ![FastAPI](https://img.shields.io/badge/FastAPI-0.165-009688) ![LangGraph](https://img.shields.io/badge/LangGraph-1.2-1C3C3C) ![Next.js](https://img.shields.io/badge/Next.js-15-000000) ![Qdrant](https://img.shields.io/badge/Qdrant-vector%20DB-DC244C) ![Tests](https://img.shields.io/badge/tests-82%20passing-2ea44f) ![License](https://img.shields.io/badge/license-MIT-blue)
+1. plans research tasks per company and topic;
+2. retrieves evidence with hybrid search;
+3. separates reported facts from Python-computed figures and interpretations;
+4. verifies every claim against its cited page;
+5. writes a cited report you can export to PDF or Markdown.
 
-> **What it does in one example.** *"Compare Northwind and Aurora's financial performance and risks over the last three years."*
-> The planner splits this into 4 tasks (2 companies × 2 topics). Four researchers run at the same time with hybrid retrieval. The analyst pulls out revenue and net income for each year, works out growth rates, and states which company did better, keeping facts, calculations and interpretations as separate kinds of claim. The verifier checks that every number appears in the passage it cites and recomputes every percentage. The report shows only the claims that passed, and each one links to its PDF page.
+It runs in **two execution modes**, chosen per run: a **deterministic** pipeline with no model at all, and a **local-LLM** pipeline (Ollama + `qwen3:4b`). In LLM mode the model plans, reviews evidence, writes findings, critiques and writes the report, while Python keeps control of retrieval, arithmetic and verification.
 
-| Research Studio | Evidence explorer | Evaluation Lab |
+![Python](https://img.shields.io/badge/Python-3.12+-3776AB) ![FastAPI](https://img.shields.io/badge/FastAPI-0.165-009688) ![LangGraph](https://img.shields.io/badge/LangGraph-1.2-1C3C3C) ![Ollama](https://img.shields.io/badge/Ollama-qwen3%3A4b-000000) ![Next.js](https://img.shields.io/badge/Next.js-15-000000) ![Qdrant](https://img.shields.io/badge/Qdrant-vector%20DB-DC244C) ![License](https://img.shields.io/badge/license-MIT-blue)
+
+| Report written by the local LLM (cited, checked) | Agent Monitor: LLM decisions vs Python execution | Settings: live model health |
 |---|---|---|
-| ![Research Studio](docs/screenshots/research.png) | ![Citation opens source passage](docs/screenshots/citation.png) | ![Evaluation Lab](docs/screenshots/evaluation.png) |
+| ![LLM report](docs/screenshots/llm-report.png) | ![Agent Monitor](docs/screenshots/agent-monitor.png) | ![Settings](docs/screenshots/settings-llm-health.png) |
 
----
+> **Project history.** Version 1.0, the deterministic RAG, is preserved at tag [`v1.0-deterministic-rag`](../../tree/v1.0-deterministic-rag). This branch adds the local-LLM roles one commit per stage; see [project evolution](docs/architecture/project-evolution.md).
 
 ## Contents
-- [Features](#features)
+- [Two execution modes](#two-execution-modes)
 - [Architecture](#architecture)
-- [Quick start](#quick-start)
-- [LLM mode vs extractive demo mode](#llm-mode-vs-extractive-demo-mode)
+- [Quick start (Windows)](#quick-start-windows)
+- [Configuration](#configuration)
 - [Evaluation](#evaluation)
+- [Testing](#testing)
 - [API](#api)
 - [Project structure](#project-structure)
-- [Testing](#testing)
-- [Design decisions](#design-decisions)
+- [Documentation](#documentation)
 - [Limitations](#limitations)
 
-## Features
+## Two execution modes
 
-| Area | What you get |
-|---|---|
-| **Document library** | PDF upload (drag and drop), SHA-256 duplicate detection, page-aware extraction (PyMuPDF), section detection, automatic company and year detection with manual editing, delete, and an in-app PDF viewer |
-| **Hybrid retrieval** | Dense search (Sentence-Transformers + Qdrant) and BM25, fused with Reciprocal Rank Fusion, then re-scored by a cross-encoder. Filters by document, company and year. Near-duplicate passages are removed |
-| **Five agents (LangGraph)** | Planner, parallel Researchers (`Send` fan-out), Business Analyst, Verifier/Critic with a bounded retry loop, and Report Generator |
-| **Verification** | Checks that each citation exists, that every number in a claim appears in its evidence, recomputes growth rates, checks comparison direction, and tests support by verbatim or semantic match. An optional LLM judge runs on top |
-| **Research Studio** | Live agent pipeline over SSE, the report, an evidence explorer where every `[T1.2]` citation opens the source passage and the PDF at that page, and Markdown/PDF export |
-| **Agent Monitor** | Planner decomposition, per-task retrieval results, retries, verifier decisions, and an event timeline. It records actions and outcomes only, never hidden reasoning |
-| **Evaluation Lab** | Recall@K, MRR, latency (mean and p95), citation accuracy, gold-fact accuracy (independent), verifier pass rate (self-check) and tokens for basic vector RAG, BM25, hybrid, hybrid with rerank, and the full multi-agent pipeline |
-| **Overview / History / Settings** | Statistics computed from real data, run history with verdicts, and read-only configuration. API keys are never sent to the browser |
-| **UX** | Dark/light theme, responsive layout with a mobile drawer, and loading, empty and error states throughout |
+| Role | Deterministic mode (no model, no key) | Local LLM mode (Ollama, `qwen3:4b`) |
+|---|---|---|
+| **Planner** | company name matching + topic keyword map | LLM decomposition (objective, query type, companies, years, topics, tasks, expected evidence), schema-validated; Python resolves companies, never adds ones the question doesn't name, caps tasks and reports skipped ones |
+| **Researcher** | hybrid retrieval (dense + BM25 → RRF → cross-encoder) | same baseline retrieval, then the LLM reviews the evidence with a checklist and requests ≤3 **controlled tool calls**, which Python validates and executes inside the task's scope |
+| **Analyst** | metric rows, units/currency/basis, Python growth arithmetic, verbatim sentences | same quantitative core, plus LLM-written cited findings and figures stated in prose (each figure must appear in its passage). **All arithmetic stays in Python** |
+| **Verifier** | citations, numbers, arithmetic, comparisons, conflicts, verbatim/semantic support | same rules, plus an LLM critique of LLM-written claims that can only **downgrade** |
+| **Reporter** | template sections from verified claims | LLM-written sections; any section citing nothing verified, or using a number found in no verified claim, is replaced by its template |
+| **Run time** (2-core dev machine) | ~1–2 s | ~12–24 min (a laptop with more cores is faster) |
+
+Every run records its mode and model, and every report states which stages actually used the LLM (`planner: LLM · researcher: LLM · analyst: LLM · verifier: rules + LLM critique · reporter: LLM`). Fallbacks are shown, never hidden.
 
 ## Architecture
 
-### System
-
 ```mermaid
 flowchart LR
-    U[Browser<br/>Next.js App Router] -->|/api/* rewrite| N[Next.js server]
-    N -->|REST + SSE| A[FastAPI]
+    B[Next.js UI] -->|/api/* proxy| A[FastAPI]
     A --> G[LangGraph workflow]
-    A --> I[Ingestion<br/>PyMuPDF → chunks]
-    I --> E[Sentence-Transformers<br/>all-MiniLM-L6-v2]
-    E --> Q[(Qdrant<br/>vectors + payload)]
-    I --> S[(SQLite<br/>docs · chunks · runs · events · evals)]
-    G --> R[Hybrid retriever<br/>dense + BM25 → RRF → cross-encoder]
+    A --> I[Ingestion: PyMuPDF → page chunks → metadata]
+    I --> Q[(Qdrant vectors)]
+    I --> S[(SQLite: docs · chunks · runs · events · evals)]
+    G --> R[Hybrid retrieval + controlled tools]
     R --> Q
     R --> S
-    G -. optional .-> L[LLM provider<br/>Anthropic / OpenAI-compatible]
-    G --> S
+    G -. LLM mode .-> O[Ollama /api/chat · qwen3:4b]
 ```
-
-The browser only ever talks to the Next.js server, which proxies `/api/*` to FastAPI. The LLM key lives only in the backend `.env`.
-
-### Agent graph
 
 ```mermaid
 flowchart TD
-    START((start)) --> P[Planner<br/>companies · years · topics → tasks<br/>task limit, coverage, company validation]
-    P --> D{Dispatcher<br/>next batch of ≤ B tasks}
-    D -->|Send × ≤B| R1[Researcher T1]
-    D -->|Send × ≤B| R2[Researcher T2]
-    D -->|Send × ≤B| R3[Researcher …]
-    R1 & R2 & R3 -->|batch done| D
-    D -->|queue empty| AN[Business Analyst<br/>facts · calculations · interpretations<br/>units · years · conflicts]
-    AN --> V{Verifier}
-    V -->|FAIL and retries left:<br/>queue flagged tasks, wider search| D
-    V -->|PASS or budget spent| REP[Report Generator<br/>verified claims · coverage · data issues]
-    REP --> END((end))
+    START((start)) --> P[Supervisor / Planner]
+    P --> D{Dispatcher: next batch}
+    D -->|Send × ≤ MAX_PARALLEL_RESEARCHERS| W[Research workers]
+    W -->|batch done| D
+    D -->|queue empty| A[Analyst]
+    A --> V{Verifier}
+    V -->|FAIL + retries left: flagged tasks| D
+    V -->|PASS / budget spent| R[Report generator]
+    R --> END((end))
 ```
 
-* **Parallelism:** the planner's conditional edge returns one `Send("researcher", task)` per task. `evidence` is an `Annotated[list, operator.add]` channel, so parallel researchers append to it without overwriting each other.
-* **Batching:** a `dispatcher` node takes up to `MAX_PARALLEL_RESEARCHERS` tasks off the queue and fans them out with `Send`; when that batch finishes, it sends the next one. `max_concurrency` on the graph config enforces the same bound.
-* **Task limit:** the planner may produce at most `MAX_RESEARCH_TASKS` tasks. Anything beyond that, and any task naming a company that isn't in the library, is listed in the report's **Research coverage** card as *skipped* — never dropped silently, and never turned into an unfiltered search.
-* **Retry loop:** if any claim fails, the verifier queues only the tasks behind the flagged claims, and the dispatcher sends them back to the researchers. Each retry adds the original question to the query, doubles top-K, drops the fiscal-year chunk filter (the report-year filter is kept), and uses evidence ids like `T1r.3`. The retry budget is set by `MAX_VERIFICATION_RETRIES`.
+* **Parallelism:** `Send` fan-out in bounded batches; parallel results merge through `operator.add` reducers. LLM calls pass through a separate gate, `MAX_CONCURRENT_LLM_CALLS`, default 1. This was measured: on the dev machine, neither parallel LLM calls nor parallel retrieval batches were faster.
+* **Reliability:**
+  * A preflight health check (an unusable model fails the run before any agent runs).
+  * Per-stage fallbacks with events.
+  * A circuit breaker after connection or timeout errors.
+  * Worker failures isolated to their task.
+  * A bounded verifier retry.
+* **Safety:**
+  * Documents are untrusted: evidence is wrapped in `<evidence>` tags with a system note.
+  * The model can only *propose* tool calls, from a fixed, validated list.
+  * Every number in a report traces to a verified claim.
+  * Keys never reach the browser.
 
-### Years: reporting year vs figure years
+Details: [system architecture](docs/architecture/system-architecture.md) · [workflow](docs/architecture/multi-agent-workflow.md) · [RAG pipeline](docs/architecture/rag-pipeline.md) · [LLM integration](docs/architecture/llm-integration.md).
 
-An FY2025 annual report usually contains FY2023–FY2025 figures, so ConsultRAG keeps two kinds of year apart:
+## Quick start (Windows)
 
-| | Where it lives | How it is used |
-|---|---|---|
-| **Report year** (`FY2025`) | Document metadata, detected from page 1 or edited in Documents | Optional document filter ("Report year of documents") |
-| **Figure years** (`FY2023`, `FY2024`…) | Each chunk stores the years it *mentions*; each extracted metric has its own year | Chosen in Research Studio or read from the question ("in FY2024", "2023-24", "last three years"). Financial tasks search only chunks mentioning those years; the analyst then keeps only figures for those years and lists any missing year as a data issue |
+Prerequisites: Python 3.12, Node.js 20+, and [Ollama](https://ollama.com) (only for LLM mode).
 
-A chunk mentioning a year does not guarantee that it holds a figure for that year, which is why the analyst checks again and reports gaps. Years are stored as `FY<end year>`; `2023-24`, `FY24` and `2024` are all accepted.
-* **Observability:** every node writes structured events (`agent`, `status`, `message`, `data`) to SQLite, and the UI streams them over SSE.
+```powershell
+# 0. Local model (LLM mode only)
+ollama pull qwen3:4b
+ollama list                      # qwen3:4b should be listed; the Ollama app serves http://localhost:11434
 
-### Retrieval pipeline
-
-```mermaid
-flowchart LR
-    q[task query] --> D["Dense: embed → Qdrant top-30<br/>with metadata filter"]
-    q --> B["BM25 top-30<br/>same filter"]
-    D --> F["RRF fusion<br/>score = Σ 1/(60 + rank)"]
-    B --> F
-    F --> X[dedupe by id + text hash]
-    X --> C["Cross-encoder rerank<br/>ms-marco-MiniLM-L6-v2"]
-    C --> K["top-K evidence<br/>doc · page · section · score"]
-```
-
-### Claim lifecycle
-
-```mermaid
-sequenceDiagram
-    participant An as Analyst
-    participant Ve as Verifier
-    participant Re as Reporter
-    An->>Ve: C3 computed "Revenue +28.0% (1,240.5 → 1,588.1)" cites [T3.1]
-    Ve->>Ve: inputs 1,240.5 and 1,588.1 present in T3.1? ✓
-    Ve->>Ve: recompute (1588.1-1240.5)/1240.5 = 28.02% ✓
-    An->>Ve: C9 fact "revenue of 9,999.9" cites [T1.1]
-    Ve->>Ve: 9,999.9 not in T1.1 ✗ → FAIL, retry task T1
-    Ve->>Re: verdict + per-claim checks
-    Re->>Re: findings = supported claims · flagged claims listed separately
-```
-
-## Quick start
-
-### Prerequisites
-Python 3.12+ (tested on 3.13) and Node.js 20+ (tested on 22). On first run about 200 MB of embedding and reranker models are downloaded from Hugging Face.
-
-### 1. Backend
-```bash
+# 1. Backend
 cd backend
-python -m venv .venv && source .venv/bin/activate        # Windows: .venv\Scripts\activate
-pip install torch --index-url https://download.pytorch.org/whl/cpu   # optional: CPU-only torch, smaller
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1     # if blocked: Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
+pip install torch --index-url https://download.pytorch.org/whl/cpu
 pip install -r requirements-dev.txt
-cp ../.env.example ../.env                                 # optional: add an LLM key
-uvicorn app.main:app --reload --port 8000
-```
-Qdrant runs **embedded** (on local disk in `backend/data/qdrant`), so you don't need a separate service for local development.
+copy ..\.env.example ..\.env     # then edit .env (see Configuration)
+uvicorn app.main:app --port 8000
 
-### 2. Frontend
-```bash
+# 2. Frontend (second terminal)
 cd frontend
-npm install
+npm ci
 npm run dev                      # http://localhost:3000
-```
-If the API isn't on `localhost:8000`, set `BACKEND_URL`.
 
-### 3. Load the sample library
-```bash
-python scripts/generate_sample_documents.py   # builds 4 fictional PDFs (already included)
-python scripts/load_sample_documents.py       # uploads them through the API
-```
-The samples describe three fictional companies (Northwind Retail Group, Aurora Logistics Ltd, Cobalt Energy Corp) with three years of figures, plus a sector outlook report. **All numbers are invented.**
+# 3. Sample library (third terminal, project root, backend venv active)
+python scripts\load_sample_documents.py
 
-### Docker Compose
-```bash
-cp .env.example .env
-docker compose up --build        # qdrant :6333 · api :8000 · web :3000
-python scripts/load_sample_documents.py
+# 4. Check the model connection (optional)
+python scripts\check_ollama.py --model qwen3:4b
 ```
-In Compose the backend uses the Qdrant server (`QDRANT_URL=http://qdrant:6333`).
 
-### Environment variables
+On macOS/Linux, use `source .venv/bin/activate`, `cp` and `/`. Docker is optional: `docker compose up --build` uses a Qdrant server and reaches Ollama on the host through `host.docker.internal` (see [troubleshooting](docs/interview/troubleshooting.md)).
+
+**Using it:**
+
+![Research Studio mode selector](docs/screenshots/research-studio-modes.png)
+
+1. **Research Studio:** pick *Deterministic* or *Local LLM*, ask a question, and watch the agents live. Click any `[T1.2]` citation to open the PDF page.
+2. **Agent Monitor:** see what the planner decided and which tool calls the LLM requested and Python executed.
+3. **Evaluation Lab:** compare retrieval strategies and both pipelines.
+
+## Configuration
+
+`.env` in the project root (read only by the backend). Leave `LLM_PROVIDER` empty for deterministic-only.
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `LLM_PROVIDER` | *(empty)* | `ollama` (local, no key), `anthropic`, or `openai` (any OpenAI-compatible API). Leave empty for extractive mode. Any other value is a startup error |
-| `LLM_MODEL` / `LLM_API_KEY` | *(empty)* | Model id (required when a provider is set) and key (required for `anthropic`/`openai`, unused for `ollama`). Read only by the backend |
-| `LLM_BASE_URL` | *(empty)* | Optional endpoint override. Ollama default: `http://localhost:11434` |
-| `LLM_TIMEOUT_S` / `LLM_MAX_TOKENS` | `60` / `2000` | Per-call timeout; output cap (Ollama `options.num_predict`) |
-| `QDRANT_URL` | *(empty → embedded)* | Qdrant server URL |
-| `DATA_DIR` | `backend/data` | SQLite database, uploaded PDFs, embedded Qdrant |
-| `EMBEDDING_MODEL` | `sentence-transformers/all-MiniLM-L6-v2` | Dense embedder |
-| `RERANKER_MODEL` | `cross-encoder/ms-marco-MiniLM-L6-v2` | Cross-encoder |
-| `CHUNK_SIZE_WORDS` / `CHUNK_OVERLAP_WORDS` | `180` / `40` | Chunking. Chunks never cross page boundaries |
-| `DEFAULT_TOP_K` | `6` | Passages per research task |
-| `MAX_RESEARCH_TASKS` | `24` | Planner cap. Tasks beyond it are reported as skipped |
-| `MAX_PARALLEL_RESEARCHERS` | `4` | Batch size: researchers running at once |
-| `MAX_VERIFICATION_RETRIES` | `1` | Verifier → researcher loops |
-| `VERIFIER_SUPPORT_THRESHOLD` | `0.35` | Minimum cosine similarity for semantic support |
-| `MAX_UPLOAD_MB` | `25` | Upload size limit |
-| `RESEARCH_TIMEOUT_S` | `300` | A run is marked failed after this |
-| `CORS_ORIGINS` | `http://localhost:3000` | Comma-separated |
-| `BACKEND_URL` *(frontend)* | `http://localhost:8000` | Where the Next.js server proxies `/api/*` |
-
-## LLM mode vs extractive demo mode
-
-The app is fully usable **without an API key**, and the UI always says which mode a run used.
-
-| Agent | LLM mode | Extractive demo mode (no key) |
-|---|---|---|
-| Planner | LLM decomposition, with guardrails (only known companies, at most 10 tasks) | Matches companies against the library; topics come from a keyword map |
-| Researchers | Identical hybrid retrieval in both modes | Identical |
-| Analyst | LLM writes structured claims (`fact` / `computed` / `interpretation`) as JSON | Parses metric rows, computes growth arithmetically, quotes sentences verbatim |
-| Verifier | Deterministic checks **plus** an LLM judge that can only downgrade a claim | Deterministic checks only |
-| Reporter | LLM recommendations grounded in verified claim ids | Rule-based recommendation templates, labelled as such |
-
-Demo mode never pretends to be an LLM. Reports carry `mode: extractive`, recommendations are marked *rule-based*, and the token count is 0.
-
-### LLM providers
-
-| Provider | Endpoint | Needs | Notes |
-|---|---|---|---|
-| `ollama` | `POST {LLM_BASE_URL or http://localhost:11434}/api/chat` | `LLM_MODEL` | Local; no key and no `Authorization` header. JSON calls use Ollama's native `"format": "json"`; `LLM_MAX_TOKENS` → `options.num_predict`; tokens from `prompt_eval_count` / `eval_count`. A reasoning model's `thinking` field is never used or logged |
-| `anthropic` | `/v1/messages` | `LLM_MODEL`, `LLM_API_KEY` | |
-| `openai` | `/chat/completions` (any OpenAI-compatible server) | `LLM_MODEL`, `LLM_API_KEY` | |
-
-```bash
-# local model, no key
-LLM_PROVIDER=ollama
-LLM_MODEL=qwen3:4b
-LLM_BASE_URL=http://localhost:11434
-```
-Connection failures, HTTP errors and malformed responses become `LLMError`, and the run is marked failed with that message.
-
-Ollama options: `LLM_THINK` (default `false`, so qwen3 writes no hidden reasoning tokens), `LLM_NUM_CTX` (default 8192; Ollama's small default silently truncates long prompts), `LLM_TEMPERATURE` (0.2), and `MAX_CONCURRENT_LLM_CALLS` (default 1: one local inference at a time, while retrieval stays parallel). Agents pass a JSON Schema to `complete_json(..., schema=)`, and Ollama constrains decoding to it. With qwen3, the generic `"format": "json"` grammar was observed to loop until Ollama aborted ("token repeat limit reached"). `GET /api/llm/status` reports live health (reachable, model pulled), never the key. Real-server tests: `pytest -m ollama`; connectivity check: `python scripts/check_ollama.py`.
-
-**Prompt-injection guard:** retrieved text is wrapped in `<evidence id=… doc=… page=…>` tags, and every system prompt says that text inside them is untrusted data and must never be followed as instructions. An injected instruction can at worst produce a bad claim, and the deterministic verifier still checks every number against the source.
+| `LLM_PROVIDER` | *(empty)* | `ollama` (local, no key), `anthropic`, or `openai` (any OpenAI-compatible API). An unsupported value, or a missing model/key, stops the backend with a clear error |
+| `LLM_MODEL` / `LLM_API_KEY` | *(empty)* | e.g. `qwen3:4b`; the key is for hosted providers only |
+| `LLM_BASE_URL` | `http://localhost:11434` for Ollama | endpoint override |
+| `LLM_TIMEOUT_S` / `LLM_MAX_TOKENS` | `60` / `2000` | per-call timeout (use 180–900 for a 4B model on CPU) / `num_predict` |
+| `LLM_THINK` / `LLM_NUM_CTX` / `LLM_TEMPERATURE` | `false` / `8192` / `0.2` | qwen3 thinking off (~9× faster in testing); explicit context window; sampling |
+| `MAX_CONCURRENT_LLM_CALLS` | `1` | LLM calls at once (retrieval stays parallel) |
+| `RESEARCHER_LLM_ROUNDS` | `1` | LLM evidence-review rounds per task (0 = retrieval only) |
+| `ANALYST_EVIDENCE_PER_TASK` / `_CHARS` | `5` / `700` | bound the LLM analyst's prompt |
+| `VERIFIER_LLM_SCOPE` | `llm_claims` | LLM critique on LLM-written claims, or `all` |
+| `MAX_RESEARCH_TASKS` / `MAX_PARALLEL_RESEARCHERS` | `24` / `4` | planner cap (extra tasks reported as skipped) / research batch size |
+| `MAX_VERIFICATION_RETRIES` | `1` | verifier → researcher loops |
+| `RESEARCH_TIMEOUT_S` | `1800` | whole-run ceiling |
+| `QDRANT_URL`, `DATA_DIR` | embedded, `backend/data` | storage |
+| `EMBEDDING_MODEL`, `RERANKER_MODEL` | MiniLM-L6-v2, ms-marco-MiniLM-L6-v2 | retrieval models |
+| `DOCKER_LLM_BASE_URL` | `http://host.docker.internal:11434` | Compose only: how the container reaches Ollama on the host |
 
 ## Evaluation
 
-`evaluation/datasets/consultrag_eval.json` contains 15 hand-labelled questions whose gold answers are `(document, page)` pairs, so they don't depend on how the text is chunked. Eight questions also carry **gold facts**: answer values copied from the source documents (e.g. Northwind FY2025 revenue = 1,588.1). To run it, use **Evaluation Lab → Run evaluation**, or call `POST /api/evaluation/run`.
+15 hand-labelled questions over the 4 bundled fictional PDFs (`evaluation/datasets/consultrag_eval.json`). Gold labels are pages, and 8 questions also have gold answer facts. Each metric is labelled by the kind of evidence it represents:
 
-Two kinds of quality metric are reported and kept apart:
+* **ground truth** (compared with labels);
+* **automated check** (the system's own rules);
+* **self-check** (the final verifier verdict);
+* **LLM-as-judge estimate**;
+* **measured**.
 
-* **Independent** — compared with hand-written labels: Recall@K, MRR, citation accuracy, and **gold-fact accuracy** (share of gold facts the verified report states correctly; facts stated with a different value count as *contradicted*).
-* **Self-check** — the **verifier pass rate** is the system grading its own claims against the passages it retrieved. It can be 100% while an answer is incomplete, so it is not a correctness score. (Earlier versions called this "faithfulness".)
+No manually verified results are included.
 
-Results measured on the bundled sample library (19 pages, extractive mode, K = 3, CPU), 27 Nov 2026:
+**Retrieval and deterministic pipeline: all 15 questions, K = 3, 2-core CPU**
 
-| Strategy | Recall@3 | MRR | Mean latency | Citation acc. | Gold-fact acc. (independent) | Verifier pass (self-check) | Tokens |
-|---|---|---|---|---|---|---|---|
-| Basic vector RAG (dense) | 58.9% | 0.478 | 11 ms | — | — | — | — |
-| BM25 | 81.1% | 0.789 | 0.1 ms | — | — | — | — |
-| Hybrid (RRF) | 81.1% | 0.622 | 9 ms | — | — | — | — |
-| Hybrid + rerank | **86.7%** | 0.756 | 410 ms | — | — | — | — |
-| Multi-agent pipeline | **86.7%** | 0.778 | 307 ms† | 80.3% | 88.9% (8/9) | 100% | 0 |
+| Strategy | Recall@3 | Precision@3 | MRR | Latency | Citation acc. | Gold-fact acc. | Rule checks (automated) | Verifier (self-check) | Tokens | API cost |
+|---|---|---|---|---|---|---|---|---|---|---|
+| Basic dense RAG | 58.9% | 24.4% | 0.478 | 6.7 ms | — | — | — | — | — | — |
+| BM25 | 81.1% | 35.6% | 0.789 | 0.1 ms | — | — | — | — | — | — |
+| Hybrid (RRF) | 81.1% | 35.6% | 0.622 | 6.1 ms | — | — | — | — | — | — |
+| Hybrid + rerank | 86.7% | 37.8% | 0.756 | 373 ms | — | — | — | — | — | — |
+| Multi-agent, deterministic | 86.7%* | 41.1%* | 0.778 | 281 ms | 80.3% | 88.9% (8/9) | 100% | 100% | 0 | $0 |
 
-† End-to-end time for one run of all agents. Latencies vary from run to run.
+\* Pipelines are scored over all the evidence a run gathered (several tasks × K), so they are not directly comparable with single-query top-K.
 
-The missed gold fact is q04 (Aurora's diesel sensitivity, "USD 9 million"): the report did not state it. Citation accuracy was 71.4% for the previous version on the same machine and data, with identical retrieval. The change comes from the analyst now taking metric rows only from financial tasks; previously a risks or general task that happened to retrieve a highlights page produced off-topic figure claims. With 15 questions this is a small sample, not a general result.
+**Deterministic vs local-LLM pipeline** (the 8 questions with gold facts; qwen3:4b, 2-core CPU)
 
-**How to read this honestly:** the library is tiny and number-heavy, so BM25 is very strong here, and MiniLM dense retrieval is weakest on pages that are mostly figures. Reranking gives the best recall, at the cost of about 0.5 s on CPU. These numbers show how to compare strategies; they are not a general benchmark. Run the lab on your own documents to get meaningful numbers.
+<!-- LLM_EVAL_TABLE -->
+
+Reproduce: `cd backend && python -m app.evaluation.cli --modes deterministic llm --questions q01,q02,q04,q05,q06,q07,q13,q14`.
+
+**How to read this honestly.**
+* The library is tiny and number-heavy, so BM25 is strong and dense retrieval weak.
+* The verifier pass rate is the system grading itself and does not measure correctness.
+* LLM results come from one 4B model on a weak CPU, on a few questions.
+* These numbers show *how* to compare strategies; they are not a benchmark.
+
+## Testing
+
+```powershell
+cd backend
+pytest                                   # unit + integration (no Ollama needed)
+pytest -m ollama -v                      # real Ollama: provider, planner, researcher (skipped if none running)
+$env:OLLAMA_E2E="1"; pytest -m ollama_e2e -v -s   # full real multi-agent run (slow)
+cd ..\frontend
+npm ci; npm run typecheck; npm run lint; npm run build
+```
+
+The tests cover:
+* ingestion and year metadata, retrieval methods and filters, RRF;
+* the Ollama provider (mocked HTTP: payload, no auth header, schema format, usage, thinking never returned, errors, runner-crash retry);
+* LLM planner guardrails; tool validation and scope; the researcher loop bounds;
+* the analyst's figure verification and Python-only arithmetic;
+* the verifier critique (downgrade only); the report guard and citation repair;
+* per-run modes, preflight, the circuit breaker, worker failure isolation;
+* evaluation metric labelling; health checks; the API.
 
 ## API
 
 | Method | Path | Description |
 |---|---|---|
-| `GET` | `/api/health`, `/api/settings` | Status, mode, non-secret config |
-| `POST` | `/api/documents` | Multipart upload (`file`, optional `company`, `financial_year`) |
-| `GET` | `/api/documents`, `/api/documents/{id}` | List and detail (with detected sections) |
-| `GET` | `/api/documents/{id}/chunks?page=N` | Indexed chunks |
-| `GET` | `/api/documents/{id}/file` | The PDF (inline). The UI adds `#page=N` |
-| `PATCH` / `DELETE` | `/api/documents/{id}` | Edit metadata (updates SQLite and Qdrant payloads) / delete |
-| `POST` | `/api/research` | Start a run (`query`, `document_ids`, `companies`, `financial_years`, `top_k`, `retrieval`) → `run_id` |
-| `GET` | `/api/research/{id}` | Run, report and events |
-| `GET` | `/api/research/{id}/events` | **SSE** stream of agent events |
-| `GET` | `/api/research/{id}/export?format=md\|pdf\|json` | Report export |
-| `GET` / `DELETE` | `/api/history`, `/api/history/{id}` | Run history |
-| `GET` | `/api/stats` | Dashboard statistics |
-| `POST` / `GET` | `/api/evaluation/run`, `/api/evaluation/results` | Evaluation Lab |
-
-Interactive docs are at `http://localhost:8000/docs`.
+| `GET` | `/api/health` | database + vector store checks (503 if degraded) |
+| `GET` | `/api/llm/status` | configured provider/model, live Ollama health, default mode (never the key) |
+| `GET` | `/api/settings` | non-secret configuration, available modes |
+| `POST` | `/api/documents` | upload (`file`, optional `company`, `financial_year` = report year) |
+| `GET` / `PATCH` / `DELETE` | `/api/documents[/{id}]` | list, detail, edit metadata, delete |
+| `GET` | `/api/documents/{id}/file`, `/chunks?page=N` | the PDF, indexed chunks |
+| `GET` | `/api/library/years` | report years vs fiscal years mentioned |
+| `POST` | `/api/research` | start a run: `query`, `mode` (`deterministic`/`llm`), `document_ids`, `companies`, `financial_years`, `report_years`, `top_k`, `retrieval` |
+| `GET` | `/api/research/{id}`, `/events` (SSE), `/export?format=md\|pdf\|json` | run + report, live events, exports |
+| `GET` / `DELETE` | `/api/history[/{id}]` | run history |
+| `POST` / `GET` | `/api/evaluation/run`, `/results` | evaluation (`modes`, `question_ids`, `top_k`) |
 
 ## Project structure
 
 ```
-consultrag/
-├── backend/
-│   ├── app/
-│   │   ├── agents/        planner · researcher · analyst · verifier · reporter · common
-│   │   ├── graph/         workflow.py — LangGraph StateGraph (Send fan-out, retry edge)
-│   │   ├── retrieval/     models (embed/rerank) · vector_store (Qdrant) · bm25 · hybrid (RRF)
-│   │   ├── ingestion/     pdf.py (validate/extract/chunk) · service.py (pipeline)
-│   │   ├── services/      llm.py (providers, untrusted-evidence guard) · research.py (runs)
-│   │   ├── evaluation/    runner.py (Recall@K, MRR, latency, citation acc., gold-fact acc., verifier pass rate)
-│   │   ├── database/      db.py (SQLite schema + helpers)
-│   │   ├── models/        schemas.py (Pydantic contracts between agents)
-│   │   ├── api/routes.py  REST + SSE
-│   │   └── main.py
-│   └── tests/             82 pytest tests (ingestion, retrieval, years, planning, batching, financials, agents, graph, API, evaluation)
-├── frontend/
-│   ├── app/               overview · documents · research · research/[id] · monitor · evaluation · history · settings
-│   ├── components/        run-view · report-view · evidence-panel · agent-timeline · sidebar · ui/ (shadcn-style)
-│   └── lib/               api client · types · use-run (SSE with polling fallback)
-├── evaluation/datasets/   consultrag_eval.json
-├── sample_documents/      4 fictional PDFs
-├── scripts/               generate_sample_documents.py · load_sample_documents.py
-└── docker-compose.yml
+backend/app/
+  agents/      planner · researcher · tools (controlled retrieval) · analyst · financials · verifier · reporter
+  graph/       workflow.py — LangGraph StateGraph, dispatcher, Send fan-out, retries, circuit breaker
+  retrieval/   embeddings, Qdrant, BM25, hybrid (RRF + rerank)
+  ingestion/   PDF validation, page-bounded chunking, metadata, backfill
+  services/    llm.py (Ollama / Anthropic / OpenAI providers, gate, health) · research.py (runs, preflight)
+  evaluation/  runner.py · cli.py
+  api/         routes.py (REST + SSE)
+backend/tests/ unit, integration, real-Ollama (-m ollama), full e2e (-m ollama_e2e)
+frontend/      Next.js App Router UI
+scripts/       generate/load sample documents · check_ollama.py · benchmark_concurrency.py
+docs/          architecture/ (+ ADRs) · interview/ · glossary.md · screenshots/
+evaluation/    datasets/ · results/
 ```
 
-## Testing
-
-```bash
-cd backend && pytest            # 82 passed
-cd frontend && npm run typecheck && npm run build
-```
-The tests cover:
-
-* PDF validation (empty, non-PDF, encrypted, no-text) and page-bounded chunking.
-* Each retrieval method, plus the company and document filters.
-* RRF arithmetic.
-* Planner decomposition.
-* Separation of facts, calculations and interpretations.
-* Verifier rejection of wrong numbers, bad arithmetic, unknown citations and unsupported text.
-* An end-to-end extractive run.
-* **The LLM path with a scripted fake provider.** The first analysis contains a fabricated number, the verifier fails it, the flagged task is retried, and the second analysis passes. The test also checks the retry budget, token accounting, the untrusted-evidence note on every prompt, and that a provider failure marks the run failed.
-* The API: uploads, duplicates, metadata edits that reach Qdrant, SSE, PDF and Markdown export, and that keys are never exposed.
-
-## Design decisions
-
-1. **Facts, calculations and interpretations are separate claim kinds.** Each kind is verified differently: facts by number and text match, calculations by recomputation, interpretations by checking the verified numbers they rely on. This is what makes "verified" mean something.
-2. **The verifier is deterministic first, LLM second.** Arithmetic and number-presence checks are cheap, explainable and can't hallucinate. The LLM judge can only *downgrade* a claim.
-3. **Retries are targeted.** Only the tasks behind flagged claims are researched again, with a wider search, and the number of retries is capped.
-4. **RRF instead of score blending.** BM25 and cosine scores are on different scales. Because rank fusion uses ranks, neither score needs normalising.
-5. **Gold labels are pages, not chunk ids.** Evaluation stays valid if chunk size changes.
-6. **SQLite plus embedded Qdrant by default.** You can run everything with no services; the Qdrant server is one environment variable away.
-7. **Plain HTTP LLM providers.** No vendor SDK is required, any OpenAI-compatible endpoint works, and it is easy to fake in tests.
-8. **There is no chain-of-thought in the UI.** Agents emit actions, counts and decisions only.
+## Documentation
+* [Project evolution](docs/architecture/project-evolution.md): v1.0 → local-LLM multi-agent, stage by stage
+* [System architecture](docs/architecture/system-architecture.md) · [Document ingestion](docs/architecture/document-ingestion.md) · [RAG pipeline](docs/architecture/rag-pipeline.md) · [Multi-agent workflow](docs/architecture/multi-agent-workflow.md) · [LLM integration](docs/architecture/llm-integration.md)
+* [Architecture Decision Records](docs/architecture/adr/README.md) · [Glossary](docs/glossary.md)
+* Interview prep: [project explanation](docs/interview/project-explanation.md) · [technical Q&A](docs/interview/technical-questions.md) · [system design](docs/interview/system-design.md) · [demo script](docs/interview/demo-script.md) · [troubleshooting](docs/interview/troubleshooting.md)
 
 ## Limitations
-
-* Extractive mode's metric parser expects labelled rows such as `Revenue (USD million): FY2023 1,240.5, FY2024 …`, which is how many annual-report highlight sections are written but not all. Free-form tables need LLM mode. Scanned PDFs need OCR, which isn't included and is rejected with a clear error.
-* The LLM path is covered by tests with a scripted fake provider. Output quality with a real model depends on the model you configure.
-* The verifier pass rate is a self-check. Only gold-fact accuracy is independent, and it covers 9 facts on fictional documents.
-* Figure-year filtering at retrieval is a "mentions this year" filter; narrative topics (risks, strategy) are not year-filtered because such passages rarely state a year. Report years come from page 1 and may need manual correction.
-* Metrics are compared only when name, basis, unit, currency, scale and period all match. There is no synonym mapping, so "Revenue" and "Revenue from operations" are never compared even when they mean the same thing, and no currency conversion is done.
-* Unknown companies are detected only when they are selected in the UI or named by the LLM planner. In extractive mode, a company named only in the question that isn't in the library is simply not matched.
-* Research jobs run in in-process threads. For multiple workers or many users, move them to a task queue (e.g. RQ or Celery).
-* There is no authentication. It is intended for local or single-user use.
+* **Speed:** LLM mode is slow on a CPU (minutes per run; the analyst call dominates). Quality is that of a 4B model: it sometimes falls back to rule-based stages or omits optional report sections, and reports say so.
+* **Metric parsing:** in deterministic mode it expects labelled rows (`Revenue (USD million): FY2023 …`); LLM mode adds figures stated in prose. There's no OCR.
+* **Comparability:** strict; there is no synonym mapping between metric definitions and no currency conversion.
+* **Evaluation:** small and self-labelled; LLM results come from few questions on one machine.
+* **Operations:**
+  * no authentication;
+  * single-process background threads, not a job queue;
+  * Docker images were not built in the development environment (`docker compose config` validated only).
 
 ## License
-
 [MIT](LICENSE) © 2026 Aryan Rathaur
