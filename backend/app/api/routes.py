@@ -26,7 +26,24 @@ router = APIRouter(prefix="/api")
 # ------------------------------------------------------------------ health / settings
 @router.get("/health")
 def health():
-    return {"status": "ok", "mode": research.current_mode()}
+    """Liveness + dependencies: database and vector store must answer (503 otherwise).
+    The LLM is reported, not required — deterministic mode works without it."""
+    checks = {}
+    try:
+        db.row("SELECT 1 AS ok")
+        checks["database"] = "ok"
+    except Exception as exc:                     # noqa: BLE001
+        checks["database"] = f"error: {type(exc).__name__}"
+    try:
+        vector_store.count()
+        checks["vector_store"] = "ok"
+    except Exception as exc:                     # noqa: BLE001
+        checks["vector_store"] = f"error: {type(exc).__name__}"
+    ok = all(v == "ok" for v in checks.values())
+    body = {"status": "ok" if ok else "degraded", "mode": research.current_mode(), "checks": checks}
+    if not ok:
+        raise HTTPException(503, body)
+    return body
 
 
 @router.get("/llm/status")
