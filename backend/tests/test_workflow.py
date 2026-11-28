@@ -34,15 +34,14 @@ class FakeLLM(llm_mod.LLMProvider):
             blocks = user.split("<evidence ")[1:]
             fin = next(b.split('id="')[1].split('"')[0] for b in blocks if "Revenue (USD million)" in b)
             number = "9,999.9" if self.analyses == 1 else "1,588.1"
-            out = {"claims": [
-                {"claim_id": "X", "text": f"Northwind reported revenue of {number} USD million in FY2025.",
-                 "kind": "fact", "topic": "financial performance", "company": "Northwind Retail Group",
-                 "task_id": "T1", "evidence_ids": [fin]},
-                {"claim_id": "Y", "text": "Revenue grew 28.0% between FY2023 and FY2025.", "kind": "computed",
-                 "topic": "financial performance", "company": "Northwind Retail Group", "task_id": "T1",
-                 "evidence_ids": [fin], "calc": {"op": "growth_pct", "from": 1240.5, "to": 1588.1, "result": 28.0}}],
-                "metrics": [{"company": "Northwind Retail Group", "metric": "Revenue", "financial_year": "FY2025",
-                             "value": 1588.1, "unit": "USD million", "evidence_id": fin}]}
+            out = {"findings": [
+                {"kind": "fact", "topic": "financial performance", "company": "Northwind Retail Group",
+                 "text": f"Northwind reported revenue of {number} USD million in FY2025.", "evidence_ids": [fin]},
+                {"kind": "interpretation", "topic": "financial performance", "company": "Northwind Retail Group",
+                 "text": "Revenue growth suggests strong demand for Northwind's online channel.",
+                 "evidence_ids": [fin]}],
+                "metrics": [{"company": "Northwind Retail Group", "metric": "Free cash flow", "financial_year": "FY2025",
+                             "value": 96.4, "unit": "USD million", "evidence_id": fin}]}
         elif system.startswith("You are the verification agent"):
             out = {"results": []}            # defer to deterministic checks
         else:                                # recommendations
@@ -87,7 +86,10 @@ def test_llm_mode_with_verifier_retry(library, fake_llm):
     assert any(e["agent"].startswith("researcher:T1") and "Retrying" in e["message"] for e in events)
     rep = run["report"]
     assert rep["verification"]["verdict"] == "PASS", run["verification"]
-    assert rep["verification"]["checked"] == 2
+    llm_claims = [c for items in rep["findings"].values() for c in items if "1,588.1 USD million" in c["text"]]
+    assert llm_claims                                               # the corrected LLM fact passed
+    assert any(m["metric"] == "Free cash flow" and m["value"] == 96.4 for m in rep["metrics_table"])  # prose figure
+    assert any(c["kind"] == "computed" for items in rep["findings"].values() for c in items)          # Python math
     assert any(e["evidence_id"].startswith("T1r.") for e in rep["evidence"])
     assert rep["recommendations"]["source"] == "llm"
     # planner guardrail: unknown company dropped

@@ -102,12 +102,15 @@ class Claim(BaseModel):
     evidence_ids: list[str] = Field(default_factory=list)
     # For computed claims: {"op": "growth_pct", "from": x, "to": y, "result": r}
     calc: dict | None = None
+    origin: Literal["rule", "llm"] = "rule"     # rule = deterministic code; llm = written by the model
 
 
 class Analysis(BaseModel):
     claims: list[Claim]
     metrics: list[Metric] = Field(default_factory=list)
     issues: list[DataIssue] = Field(default_factory=list)
+    source: Literal["rule", "llm", "rule_fallback"] = "rule"
+    note: str = ""
 
 
 # ---------------------------------------------------------------- verifier
@@ -174,3 +177,26 @@ class LLMPlan(BaseModel):
     financial_years: list[str] = Field(default_factory=list, max_length=20)
     topics: list[str] = Field(default_factory=list, max_length=50)
     tasks: list[LLMPlanTask] = Field(min_length=1, max_length=100)
+
+
+class LLMMetric(BaseModel):
+    company: str | None = None
+    metric: str = Field(max_length=80)
+    financial_year: str = Field(max_length=20)
+    value: float
+    unit: str = Field(default="", max_length=40)
+    basis: Literal["consolidated", "standalone"] | None = None
+    evidence_id: str = Field(max_length=20)
+
+
+class LLMFinding(BaseModel):
+    kind: Literal["fact", "interpretation"]
+    topic: str = Field(max_length=60)
+    company: str | None = None
+    text: str = Field(max_length=400)
+    evidence_ids: list[str] = Field(min_length=1, max_length=4)
+
+
+class LLMAnalysis(BaseModel):
+    metrics: list[LLMMetric] = Field(default_factory=list, max_length=20)
+    findings: list[LLMFinding] = Field(default_factory=list, max_length=16)

@@ -252,18 +252,33 @@ def analyst_node(state: ResearchState) -> dict:
     llm = get_llm()
     if llm:
         feedback = ""
-        if state.get("verification"):
+        if state.get("verification") and state.get("analysis"):
             v = Verification.model_validate(state["verification"])
-            feedback = "\n".join(f"{c.claim_id}: {c.reason}" for c in v.checks if not c.supported)
-        a = analyst.analyze_llm(llm, usage_for(run_id), state["query"], plan, evidence, feedback)
+            text = {c["claim_id"]: c["text"] for c in state["analysis"]["claims"]}
+            feedback = "\n".join(f'- "{text.get(c.claim_id, c.claim_id)[:160]}" — {c.reason}'
+                                 for c in v.checks if not c.supported)
+        s = get_settings()
+        try:
+            a = analyst.analyze_llm(llm, usage_for(run_id), state["query"], plan, evidence, feedback,
+                                    s.analyst_evidence_per_task, s.analyst_evidence_chars)
+        except (LLMError, ValidationError) as exc:
+            reason = f"{type(exc).__name__}: {str(exc).splitlines()[0][:200]}"
+            db.add_event(run_id, "analyst", "info", "LLM analysis was unusable — using deterministic analysis",
+                         {"reason": reason})
+            a = analyst.analyze_extractive(plan, evidence).model_copy(update={"source": "rule_fallback",
+                                                                               "note": reason})
     else:
         a = analyst.analyze_extractive(plan, evidence)
     kinds = {k: sum(c.kind == k for c in a.claims) for k in ("fact", "computed", "interpretation")}
+    by_llm = sum(c.origin == "llm" for c in a.claims)
+    who = {"llm": "LLM analyst", "rule": "Rule-based analyst", "rule_fallback": "Rule-based analyst (LLM fallback)"}
     db.add_event(run_id, "analyst", "completed",
-                 f"Produced {len(a.claims)} claims ({kinds['fact']} facts, {kinds['computed']} calculations, "
+                 f"{who[a.source]}: {len(a.claims)} claims ({kinds['fact']} facts, {kinds['computed']} calculations, "
                  f"{kinds['interpretation']} interpretations) and {len(a.metrics)} metrics"
-                 + (f"; {len(a.issues)} data issue(s) reported" if a.issues else ""),
-                 {**kinds, "issues": [i.model_dump() for i in a.issues]})
+                 + (f"; {len(a.issues)} data issue(s) reported" if a.issues else "")
+                 + (f" — {by_llm} written by the LLM, calculations by Python" if a.source == "llm" else ""),
+                 {**kinds, "source": a.source, "note": a.note, "llm_claims": by_llm,
+                  "issues": [i.model_dump() for i in a.issues]})
     return {"analysis": a.model_dump()}
 
 

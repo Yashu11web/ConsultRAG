@@ -64,10 +64,12 @@ class Settings(BaseSettings):
     max_research_tasks: int = 24           # planner cap; tasks beyond it are reported as skipped, never dropped silently
     max_parallel_researchers: int = 4      # batch size = max researchers running at once
     max_verification_retries: int = 1
+    analyst_evidence_per_task: int = 5     # LLM analyst prompt: passages per task
+    analyst_evidence_chars: int = 700      # ... and characters per passage (bounded local context)
     researcher_llm_rounds: int = 1         # LLM mode: evidence-review rounds per task (0 = baseline retrieval only)
     researcher_extra_passages: int = 4     # max passages LLM-requested tools may add beyond top-k
     verifier_support_threshold: float = 0.35
-    research_timeout_s: float = 300.0
+    research_timeout_s: float = 1800.0     # ceiling per run; local-LLM runs take minutes on a laptop CPU
 
     cors_origins: str = "http://localhost:3000"
 
