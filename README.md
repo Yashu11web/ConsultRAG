@@ -174,7 +174,16 @@ No manually verified results are included.
 
 **Deterministic vs local-LLM pipeline** (the 8 questions with gold facts; qwen3:4b, 2-core CPU)
 
-<!-- LLM_EVAL_TABLE -->
+| Pipeline (n = 8) | Recall* | Precision* | MRR | Citation acc. | Gold-fact acc. (ground truth) | Rule checks | Verifier (self-check) | LLM critique support (LLM-as-judge) | Mean latency (p95) | Tokens / run | API cost |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| Multi-agent, deterministic | 93.8% | 35.4% | 0.833 | 81.2% | 88.9% (8/9, 1 absent) | 100% | 100% | — | 0.28 s (0.46 s) | 0 | $0 |
+| Multi-agent, local LLM (qwen3:4b) | 93.8% | 33.8% | 0.938 | 89.6% | **100% (9/9)** | 100% | 100% | 100% | 252 s (400 s) | 3,816 | $0 |
+
+Stages actually used in the 8 LLM runs: planner, researcher and analyst were LLM in 8/8. The verifier was rules plus LLM critique in 8/8. The reporter was LLM in 7/8, with 1 run falling back to the template. There were 0 failed runs.
+
+The fact the deterministic pipeline misses is q04's "USD 9 million", which is stated in prose. The LLM analyst finds it, and the verifier confirms it in the cited passage.
+
+This comparison covers 9 gold facts and 8 questions, from one run each (run `eval_7275f436`, 2026-11-28), so a single fact moves gold-fact accuracy by 11 points.
 
 Reproduce: `cd backend && python -m app.evaluation.cli --modes deterministic llm --questions q01,q02,q04,q05,q06,q07,q13,q14`.
 

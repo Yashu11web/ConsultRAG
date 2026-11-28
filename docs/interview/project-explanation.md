@@ -30,4 +30,5 @@ ConsultRAG is a multi-agent RAG research assistant for business documents. You u
 ## Honest numbers to quote
 * Retrieval Recall@3 on the sample set: dense 58.9%, BM25 81.1%, hybrid 81.1%, hybrid + rerank 86.7%.
 * Full LLM run (2-core sandbox): ~18 min and ~12.6k tokens. Deterministic run: ~1–2 s.
+* Deterministic vs LLM pipeline on 8 questions (9 gold facts): gold-fact accuracy 88.9% → 100%, citation accuracy 81.2% → 89.6%, run time 0.28 s → ~4 min (2-core CPU). Small sample, one run each.
 * Concurrency: measured no speed-up from parallel LLM calls on that machine, so LLM calls are serialised (default 1).

@@ -63,7 +63,7 @@ Per-run mode (`deterministic | llm`); preflight health check (no agent events if
 Mode selector in Research Studio (disabled with the reason when the model is unusable); LLM health card in Settings; sidebar mode/model/health; per-run mode badge and live elapsed time; execution-stage chips; LLM-written vs template sections; claim origin; critique verdicts; LLM tool-call traces in the Agent Monitor; evidence provenance.
 
 ### 5.9 `test: extend RAG and agent evaluation`
-Precision@K; deterministic vs LLM multi-agent pipelines; total latency, tokens, API cost; every metric labelled ground truth / automated deterministic / self-check / LLM-as-judge / measured; reproducible CLI (`python -m app.evaluation.cli`).
+Precision@K; deterministic vs LLM multi-agent pipelines; total latency, tokens, API cost; every metric labelled ground truth / automated deterministic / self-check / LLM-as-judge / measured; reproducible CLI (`python -m app.evaluation.cli`). The measured result (`eval_7275f436`) covered 8 questions with 9 gold facts. Gold-fact accuracy was 88.9% for the deterministic pipeline and 100% for the LLM pipeline. Citation accuracy was 81.2% vs 89.6%. Mean run time was 0.28 s vs 252 s, and the LLM runs used ~3.8k tokens each. This is a small sample, so it is indicative only.
 
 ### 5.10 `docs: document ConsultRAG architecture and evolution`
 This document, the architecture set, ADRs, glossary and interview preparation.
