@@ -58,3 +58,16 @@ def test_live_llm_planner_produces_valid_scoped_plan():
     plan = planner.finalize_plan(draft, cos, 24)
     assert plan.planner_source == "llm" and plan.tasks
     assert {t.company for t in plan.tasks} == {"Cobalt Energy Corp"}      # never an unrestricted task
+
+
+def test_live_researcher_round_is_valid_and_scoped(library):
+    from app.agents import researcher
+    from app.models.schemas import ResearchTask
+    cos = ["Northwind Retail Group", "Aurora Logistics Ltd", "Cobalt Energy Corp"]
+    task = ResearchTask(task_id="T1", company="Aurora Logistics Ltd", topic="operations",
+                        query="Aurora driver shortage and fleet electrification plan",
+                        evidence_types=["operations", "strategy"])
+    ev, _, trace = researcher.research_llm(_p(max_tokens=512), llm_mod.Usage(), task, 1, "hybrid_rerank",
+                                           allowed_companies=cos)
+    assert trace and "error" not in trace[0]                       # schema-valid decision from the real model
+    assert all(e.company == "Aurora Logistics Ltd" for e in ev)    # tools never left the task scope

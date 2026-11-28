@@ -19,9 +19,11 @@ class Evidence(BaseModel):
     company: str | None = None
     financial_year: str | None = None
     section: str | None = None
-    retrieval_method: str                 # dense | bm25 | hybrid_rrf | hybrid_rrf+rerank
+    retrieval_method: str                 # dense | bm25 | hybrid_rrf | hybrid_rrf+rerank | page_lookup
     score: float
     task_id: str | None = None
+    retrieved_by: str | None = None       # "baseline" (deterministic) or the LLM-requested tool call
+    retrieval_query: str | None = None
 
 
 # ---------------------------------------------------------------- planner

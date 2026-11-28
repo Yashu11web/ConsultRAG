@@ -202,9 +202,31 @@ def researcher_node(inp: ResearcherInput) -> dict:
     db.add_event(run_id, label, "running",
                  f"{'Retrying with a wider search' if inp['retry'] else 'Searching'}: "
                  f"{task.company or 'all companies'} — {task.topic} (batch {inp.get('batch', 1)})")
-    ev, info = researcher.research(task, cfg["top_k"], cfg["retrieval"], cfg.get("document_ids"),
-                                   cfg.get("report_years"), retry=inp["retry"], original_query=inp["query"],
-                                   companies=cfg.get("companies"))
+    s = get_settings()
+    llm = get_llm()
+    trace: list[dict] = []
+    if llm and s.researcher_llm_rounds > 0:
+        allowed = cfg.get("companies") or sorted({r["company"] for r in db.rows(
+            "SELECT DISTINCT company FROM documents WHERE status='indexed' AND company IS NOT NULL")})
+        ev, info, trace = researcher.research_llm(
+            llm, usage_for(run_id), task, cfg["top_k"], cfg["retrieval"], cfg.get("document_ids"),
+            cfg.get("report_years"), retry=inp["retry"], original_query=inp["query"], companies=cfg.get("companies"),
+            allowed_companies=allowed, max_rounds=s.researcher_llm_rounds, extra=s.researcher_extra_passages)
+        for r in trace:                       # one event per LLM decision, with what Python then executed
+            if r.get("error"):
+                msg = f"LLM review failed ({r['error']}) — kept baseline evidence"
+            elif not r["actions"]:
+                msg = f"LLM review round {r['round']}: evidence judged {r['assessment']}"
+            else:
+                done = sum(a["status"] == "executed" for a in r["actions"])
+                msg = (f"LLM review round {r['round']}: missing '{r['missing'] or '—'}' → requested "
+                       f"{len(r['actions'])} tool call(s); Python executed {done}, added "
+                       f"{sum(a['new_passages'] for a in r['actions'])} passage(s)")
+            db.add_event(run_id, label, "info", msg, {"llm_trace": r})
+    else:
+        ev, info = researcher.research(task, cfg["top_k"], cfg["retrieval"], cfg.get("document_ids"),
+                                       cfg.get("report_years"), retry=inp["retry"], original_query=inp["query"],
+                                       companies=cfg.get("companies"))
     filters = []
     if info.fiscal_year_filter:
         filters.append(f"chunks mentioning {', '.join(info.fiscal_year_filter)}")
@@ -215,7 +237,10 @@ def researcher_node(inp: ResearcherInput) -> dict:
                  f"in {info.latency_ms:.0f} ms" + (f" [filters: {'; '.join(filters)}]" if filters else ""),
                  {"evidence_ids": [e.evidence_id for e in ev], "retrieval_ms": round(info.latency_ms, 1),
                   "fiscal_year_filter": info.fiscal_year_filter, "report_year_filter": info.report_year_filter,
-                  "pages": sorted({f"{e.document_name} p.{e.page_number}" for e in ev})})
+                  "pages": sorted({f"{e.document_name} p.{e.page_number}" for e in ev}),
+                  "baseline_passages": sum(e.retrieved_by == "baseline" for e in ev),
+                  "llm_tool_passages": sum(e.retrieved_by not in (None, "baseline") for e in ev),
+                  "llm_trace": trace})
     return {"evidence": [e.model_dump() for e in ev], "retrieval_ms": [info.latency_ms]}
 
 
