@@ -68,13 +68,13 @@ def fake_llm():
 def test_extractive_run_end_to_end(library):
     rid = research.run_sync(ResearchRequest(query="Compare Northwind and Aurora financial performance and risks"))
     run = research.get_run(rid)
-    assert run["status"] == "completed" and run["mode"] == "extractive"
+    assert run["status"] == "completed" and run["mode"] == "deterministic"
     rep = run["report"]
     assert rep["verification"]["verdict"] == "PASS"
     assert rep["metrics_table"] and rep["references"]
     assert rep["recommendations"]["source"] == "heuristic"
     assert any("Deterministic mode" in l for l in rep["limitations"])
-    agents = [e["agent"] for e in research.events(rid)]
+    agents = [e["agent"] for e in research.events(rid) if e["agent"] != "system"]
     assert agents[0] == "planner" and sum(a.startswith("researcher:") for a in agents) == 8
     for c in [c for items in rep["findings"].values() for c in items]:     # every finding cites evidence
         assert c["evidence_ids"] and c["verification"]["method"]

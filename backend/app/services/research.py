@@ -11,14 +11,20 @@ from app.config import get_settings
 from app.database import db
 from app.graph import workflow
 from app.models.schemas import ResearchRequest
-from app.services.llm import get_llm
+from app.services import llm as llm_mod
+from app.services.llm import LLMError, get_llm
 
 log = logging.getLogger("consultrag.research")
 _pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="research")
 
 
+class ModeUnavailable(ValueError):
+    """LLM mode requested but no LLM provider is configured."""
+
+
 def current_mode() -> str:
-    return "llm" if get_llm() is not None else "extractive"
+    """Default mode for new runs: 'llm' when a provider is configured, else 'deterministic'."""
+    return "llm" if (llm_mod._override is not None or get_settings().llm_enabled) else "deterministic"
 
 
 def _config(req: ResearchRequest) -> dict:
@@ -28,27 +34,62 @@ def _config(req: ResearchRequest) -> dict:
             "report_years": req.report_years or None}
 
 
-def start(req: ResearchRequest) -> str:
+def _resolve_mode(req: ResearchRequest) -> str:
+    if req.mode == "llm" and current_mode() != "llm":
+        raise ModeUnavailable("LLM mode requested but no LLM provider is configured "
+                              "(set LLM_PROVIDER=ollama and LLM_MODEL in the backend .env).")
+    return req.mode or current_mode()
+
+
+def _preflight(mode: str) -> tuple[dict | None, str | None]:
+    """LLM mode: which provider/model the run will use, or why it cannot start. A live health
+    check runs for local providers (Ollama); hosted providers are not called here."""
+    if mode != "llm":
+        return None, None
+    try:
+        provider = get_llm()
+    except LLMError as exc:
+        return None, f"LLM mode: provider misconfigured — {exc}"
+    info = {"provider": provider.name, "model": provider.model}
+    if llm_mod._override is None:
+        h = provider.health()
+        if h.get("checked") and not (h.get("reachable") and h.get("model_available")):
+            return info, f"LLM mode: model not usable — {h.get('error')}"
+    return info, None
+
+
+def _create(req: ResearchRequest, origin: str) -> tuple[str, dict, str, str | None]:
     run_id = "run_" + uuid.uuid4().hex[:10]
     config = _config(req)
-    mode = current_mode()
-    db.execute("INSERT INTO research_runs (id, query, status, mode, config, created_at) VALUES (?,?,?,?,?,?)",
-               (run_id, req.query, "running", mode, json.dumps(config), db.now_iso()))
+    mode = _resolve_mode(req)
+    llm_info, problem = _preflight(mode)
+    config["llm"] = llm_info
+    db.execute("INSERT INTO research_runs (id, query, status, mode, config, created_at, origin) "
+               "VALUES (?,?,?,?,?,?,?)",
+               (run_id, req.query, "running", mode, json.dumps(config), db.now_iso(), origin))
     db.add_event(run_id, "system", "info",
-                 "Run started in " + ("LLM mode" if mode == "llm" else
-                                      "extractive demo mode (no LLM configured — no generated text)"))
-    threading.Thread(target=_supervise, args=(run_id, req.query, config, mode), daemon=True).start()
+                 (f"Run started in local LLM mode ({llm_info['provider']} · {llm_info['model']})"
+                  if mode == "llm" and llm_info else
+                  "Run started in LLM mode" if mode == "llm" else
+                  "Run started in deterministic mode (rule-based agents, no model calls)"),
+                 {"execution_mode": mode, "llm": llm_info})
+    if problem:                       # fail before any agent runs — no agent events are written
+        _fail(run_id, problem)
+    return run_id, config, mode, problem
+
+
+def start(req: ResearchRequest) -> str:
+    run_id, config, mode, problem = _create(req, "user")
+    if not problem:
+        threading.Thread(target=_supervise, args=(run_id, req.query, config, mode), daemon=True).start()
     return run_id
 
 
 def run_sync(req: ResearchRequest, origin: str = "user") -> str:
     """Used by tests and the evaluation lab."""
-    run_id = "run_" + uuid.uuid4().hex[:10]
-    config = _config(req)
-    mode = current_mode()
-    db.execute("INSERT INTO research_runs (id, query, status, mode, config, created_at, origin) "
-               "VALUES (?,?,?,?,?,?,?)", (run_id, req.query, "running", mode, json.dumps(config), db.now_iso(), origin))
-    _execute(run_id, req.query, config, mode)
+    run_id, config, mode, problem = _create(req, origin)
+    if not problem:
+        _execute(run_id, req.query, config, mode)
     return run_id
 
 
@@ -87,8 +128,9 @@ def _execute(run_id, query, config, mode):
         db.add_event(run_id, "system", "completed", f"Run finished in {final['latency_ms'] / 1000:.1f}s")
     except Exception as exc:  # surfaced to the UI
         log.exception("research run %s failed", run_id)
-        workflow.pop_usage(run_id)
+        spent = workflow.pop_usage(run_id)
         _fail(run_id, f"{type(exc).__name__}: {exc}")
+        db.execute("UPDATE research_runs SET tokens=? WHERE id=?", (spent.total, run_id))   # cost of a failed run
 
 
 def get_run(run_id: str) -> dict | None:

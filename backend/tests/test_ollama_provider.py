@@ -248,7 +248,7 @@ def test_no_provider_means_extractive(monkeypatch, library):
     from app.models.schemas import ResearchRequest
     from app.services import research
     run = research.get_run(research.run_sync(ResearchRequest(query="Northwind revenue")))
-    assert run["status"] == "completed" and run["mode"] == "extractive" and run["tokens"] == 0
+    assert run["status"] == "completed" and run["mode"] == "deterministic" and run["tokens"] == 0
 
 
 # ------------------------------------------------------------------ Anthropic / OpenAI unchanged

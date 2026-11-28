@@ -306,7 +306,8 @@ def llm_status() -> dict:
     out = {"llm_configured": s.llm_enabled, "provider": s.llm_provider or None, "model": s.llm_model or None,
            "max_concurrent_llm_calls": s.max_concurrent_llm_calls, "health": None}
     if _override is not None:
-        out.update(llm_configured=True, provider=_override.name, model=_override.model)
+        out.update(llm_configured=True, provider=_override.name, model=_override.model,
+                   llm_available=True, default_mode="llm")
         return out
     if s.llm_enabled:
         try:
@@ -315,6 +316,7 @@ def llm_status() -> dict:
             out["health"] = {"checked": False, "configured": False, "error": str(exc)}
     out["llm_available"] = bool(out["health"] and (out["health"].get("reachable") is not False)
                                 and out["health"].get("model_available") is not False)
+    out["default_mode"] = "llm" if out["llm_configured"] else "deterministic"
     return out
 
 

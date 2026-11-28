@@ -80,8 +80,14 @@ def usage_for(run_id: str) -> Usage:
 _broken: dict[str, str] = {}
 
 
+_modes: dict[str, str] = {}          # run_id -> execution mode chosen for that run
+
+
 def llm_for(run_id: str):
-    return None if run_id in _broken else get_llm()
+    """The LLM for this run, or None in deterministic mode / after the circuit breaker tripped."""
+    if run_id in _broken or _modes.get(run_id, "llm") != "llm":
+        return None
+    return get_llm()
 
 
 def note_llm_failure(run_id: str, reason: str) -> None:
@@ -93,6 +99,7 @@ def note_llm_failure(run_id: str, reason: str) -> None:
 
 def pop_usage(run_id: str) -> Usage:
     _broken.pop(run_id, None)
+    _modes.pop(run_id, None)
     with _usage_lock:
         return _usage.pop(run_id, Usage())
 
@@ -215,6 +222,19 @@ def route_dispatch(state: ResearchState):
 
 
 def researcher_node(inp: ResearcherInput) -> dict:
+    """One research worker. A failure here fails only this task: it is reported in the
+    coverage table and the run continues with the other tasks' evidence."""
+    try:
+        return _research(inp)
+    except Exception as exc:                       # noqa: BLE001 — isolate worker failures
+        task_id = inp["task"].get("task_id")
+        reason = f"{type(exc).__name__}: {str(exc).splitlines()[0][:200] if str(exc) else ''}"
+        db.add_event(inp["run_id"], f"researcher:{task_id}", "failed", f"Research task failed — {reason}")
+        return {"evidence": [], "retrieval_ms": [],
+                "research_log": [{"task_id": task_id, "retry": inp["retry"], "source": "failed", "error": reason}]}
+
+
+def _research(inp: ResearcherInput) -> dict:
     task = ResearchTask.model_validate(inp["task"])
     cfg, run_id = inp["config"], inp["run_id"]
     label = f"researcher:{task.task_id}"
@@ -348,9 +368,10 @@ def reporter_node(state: ResearchState) -> dict:
     plan = ResearchPlan.model_validate(state["plan"])
     a = Analysis.model_validate(state["analysis"])
     v = Verification.model_validate(state["verification"])
+    failed = {x["task_id"]: x.get("error", "") for x in state.get("research_log", []) if x["source"] == "failed"}
     r = reporter.build_report(
         state["query"], plan, a, v, [Evidence.model_validate(e) for e in state.get("evidence", [])],
-        state["mode"], state["config"]["retrieval"], llm, usage_for(run_id) if llm else None)
+        state["mode"], state["config"]["retrieval"], llm, usage_for(run_id) if llm else None, failed)
     if r["narrative"]["source"] == "template_fallback":
         note_llm_failure(run_id, r["narrative"]["note"])
     r["execution"] = ex = execution_summary(state, plan, a, v, r)
@@ -372,7 +393,8 @@ def execution_summary(state, plan: ResearchPlan, a: Analysis, v: Verification, r
     """Which stages actually used the LLM in this run — shown on the report, never assumed."""
     log = [x for x in state.get("research_log", []) if not x["retry"]]
     llm_tasks = sum(x["source"] == "llm" for x in log)
-    research = "rule" if all(x["source"] == "rule" for x in log) else (
+    log = [x for x in log if x["source"] != "failed"] or log
+    research = "rule" if all(x["source"] in ("rule", "failed") for x in log) else (
         "llm" if llm_tasks == len(log) else ("rule_fallback" if llm_tasks == 0 else "partial"))
     crit = v.llm_critique["status"] if v.llm_critique else None
     stages = {
@@ -418,6 +440,7 @@ def graph():
 
 def run_graph(run_id: str, query: str, config: dict, mode: str) -> dict[str, Any]:
     s = get_settings()
+    _modes[run_id] = mode
     t0 = time.perf_counter()
     batches = math.ceil(s.max_research_tasks / s.max_parallel_researchers)
     final = graph().invoke({"run_id": run_id, "query": query, "config": config, "mode": mode,

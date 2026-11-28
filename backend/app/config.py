@@ -1,8 +1,10 @@
 """Application settings, loaded from environment variables (or a .env file).
 
-Nothing secret is hardcoded. With no LLM_PROVIDER configured the app runs in
-"extractive" mode: every agent still runs, but analysis/verification use
-deterministic, non-LLM methods and the UI labels this clearly.
+Nothing secret is hardcoded. Two execution modes:
+  deterministic  rule-based agents, no model calls (called "extractive" before v1.1)
+  llm            agents call the configured LLM; deterministic checks still run
+With no LLM_PROVIDER only deterministic mode is available. With a provider, LLM mode
+is the default and each research request may still choose deterministic mode.
 
 LLM providers:
   ollama              needs LLM_MODEL; no API key (local server, LLM_BASE_URL optional)

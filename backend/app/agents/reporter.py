@@ -27,13 +27,19 @@ def _references(evidence: list[Evidence], used: set[str]) -> list[dict]:
     return refs
 
 
-def coverage(plan: ResearchPlan, evidence: list[Evidence]) -> list[dict]:
+def coverage(plan: ResearchPlan, evidence: list[Evidence], failed: dict | None = None) -> list[dict]:
     """Every requested (company, topic) pair and what happened to it — nothing silently dropped."""
     got = {e.task_id for e in evidence}
+    failed = failed or {}
+
+    def status(t):
+        if t.task_id in got:
+            return "researched", ""
+        if t.task_id in failed:
+            return "failed", f"research worker failed: {failed[t.task_id]}"
+        return "no_evidence", "retrieval returned no passages (including after retry)"
     rows = [{"task_id": t.task_id, "company": t.company, "topic": t.topic,
-             "status": "researched" if t.task_id in got else "no_evidence",
-             "detail": "" if t.task_id in got else "retrieval returned no passages (including after retry)"}
-            for t in plan.tasks]
+             "status": status(t)[0], "detail": status(t)[1]} for t in plan.tasks]
     rows += [{"task_id": None, "company": s.company, "topic": s.topic, "status": "skipped", "detail": s.reason}
              for s in plan.skipped_tasks]
     return rows
@@ -167,7 +173,7 @@ def llm_narrative(llm: LLMProvider, usage: Usage | None, query: str, ok_claims: 
 
 def build_report(query: str, plan: ResearchPlan, analysis: Analysis, verification: Verification,
                  evidence: list[Evidence], mode: str, retrieval: str,
-                 llm: LLMProvider | None = None, usage: Usage | None = None) -> dict:
+                 llm: LLMProvider | None = None, usage: Usage | None = None, failed_tasks: dict | None = None) -> dict:
     supported = {c.claim_id for c in verification.checks if c.supported}
     reason = {c.claim_id: c for c in verification.checks}
     ok_claims = [c for c in analysis.claims if c.claim_id in supported]
@@ -224,7 +230,7 @@ def build_report(query: str, plan: ResearchPlan, analysis: Analysis, verificatio
         limitations.append(f"Research tasks {', '.join(missing)} still had weak evidence after retries.")
     limitations.append("Analysis covers only the uploaded documents; it is not independent financial advice.")
 
-    cov = coverage(plan, evidence)
+    cov = coverage(plan, evidence, failed_tasks)
     issues: list[DataIssue] = list(analysis.issues)
     for c in plan.unresolved_companies:
         issues.append(DataIssue(kind="unknown_company", company=c,

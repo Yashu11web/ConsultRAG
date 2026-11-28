@@ -25,7 +25,7 @@ async def lifespan(_: FastAPI):
     db.execute("UPDATE research_runs SET status='failed', error='Interrupted by server restart' "
                "WHERE status='running'")
     log.info("ConsultRAG ready (data dir: %s, mode: %s)", get_settings().data_dir,
-             "llm" if get_settings().llm_enabled else "extractive")
+             "llm" if get_settings().llm_enabled else "deterministic")
     yield
 
 

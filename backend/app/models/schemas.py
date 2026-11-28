@@ -144,6 +144,8 @@ class ResearchRequest(BaseModel):
     report_years: list[str] | None = None      # restrict to documents whose reporting year is listed
     top_k: int = Field(default=6, ge=1, le=30)
     retrieval: Literal["dense", "bm25", "hybrid", "hybrid_rerank"] = "hybrid_rerank"
+    # Execution mode for this run; None = server default (LLM mode when a provider is configured)
+    mode: Literal["deterministic", "llm"] | None = None
 
     @field_validator("financial_years", "report_years")
     @classmethod
