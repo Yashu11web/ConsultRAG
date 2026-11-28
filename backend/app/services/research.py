@@ -21,14 +21,16 @@ def current_mode() -> str:
     return "llm" if get_llm() is not None else "extractive"
 
 
-def _norm_years(years):
-    return [y.upper().replace("FY", "").strip() for y in years] if years else None
+def _config(req: ResearchRequest) -> dict:
+    # years arrive canonical ("FY2024") — ResearchRequest validates and normalises them
+    return {"top_k": req.top_k, "retrieval": req.retrieval, "document_ids": req.document_ids or None,
+            "companies": req.companies or None, "financial_years": req.financial_years or None,
+            "report_years": req.report_years or None}
 
 
 def start(req: ResearchRequest) -> str:
     run_id = "run_" + uuid.uuid4().hex[:10]
-    config = {"top_k": req.top_k, "retrieval": req.retrieval, "document_ids": req.document_ids or None,
-              "companies": req.companies or None, "financial_years": _norm_years(req.financial_years)}
+    config = _config(req)
     mode = current_mode()
     db.execute("INSERT INTO research_runs (id, query, status, mode, config, created_at) VALUES (?,?,?,?,?,?)",
                (run_id, req.query, "running", mode, json.dumps(config), db.now_iso()))
@@ -42,8 +44,7 @@ def start(req: ResearchRequest) -> str:
 def run_sync(req: ResearchRequest, origin: str = "user") -> str:
     """Used by tests and the evaluation lab."""
     run_id = "run_" + uuid.uuid4().hex[:10]
-    config = {"top_k": req.top_k, "retrieval": req.retrieval, "document_ids": req.document_ids or None,
-              "companies": req.companies or None, "financial_years": _norm_years(req.financial_years)}
+    config = _config(req)
     mode = current_mode()
     db.execute("INSERT INTO research_runs (id, query, status, mode, config, created_at, origin) "
                "VALUES (?,?,?,?,?,?,?)", (run_id, req.query, "running", mode, json.dumps(config), db.now_iso(), origin))

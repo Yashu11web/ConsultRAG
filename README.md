@@ -2,7 +2,7 @@
 
 **A multi-agent RAG platform for business and financial research.** Upload annual reports and industry studies, ask a consulting-style question, and five cooperating agents plan the research, retrieve evidence in parallel, analyse it, verify every claim against its source passage, and write a cited report you can export to PDF or Markdown.
 
-![Python](https://img.shields.io/badge/Python-3.12+-3776AB) ![FastAPI](https://img.shields.io/badge/FastAPI-0.165-009688) ![LangGraph](https://img.shields.io/badge/LangGraph-1.2-1C3C3C) ![Next.js](https://img.shields.io/badge/Next.js-15-000000) ![Qdrant](https://img.shields.io/badge/Qdrant-vector%20DB-DC244C) ![Tests](https://img.shields.io/badge/tests-38%20passing-2ea44f) ![License](https://img.shields.io/badge/license-MIT-blue)
+![Python](https://img.shields.io/badge/Python-3.12+-3776AB) ![FastAPI](https://img.shields.io/badge/FastAPI-0.165-009688) ![LangGraph](https://img.shields.io/badge/LangGraph-1.2-1C3C3C) ![Next.js](https://img.shields.io/badge/Next.js-15-000000) ![Qdrant](https://img.shields.io/badge/Qdrant-vector%20DB-DC244C) ![Tests](https://img.shields.io/badge/tests-82%20passing-2ea44f) ![License](https://img.shields.io/badge/license-MIT-blue)
 
 > **What it does in one example.** *"Compare Northwind and Aurora's financial performance and risks over the last three years."*
 > The planner splits this into 4 tasks (2 companies × 2 topics). Four researchers run at the same time with hybrid retrieval. The analyst pulls out revenue and net income for each year, works out growth rates, and states which company did better, keeping facts, calculations and interpretations as separate kinds of claim. The verifier checks that every number appears in the passage it cites and recomputes every percentage. The report shows only the claims that passed, and each one links to its PDF page.
@@ -35,7 +35,7 @@
 | **Verification** | Checks that each citation exists, that every number in a claim appears in its evidence, recomputes growth rates, checks comparison direction, and tests support by verbatim or semantic match. An optional LLM judge runs on top |
 | **Research Studio** | Live agent pipeline over SSE, the report, an evidence explorer where every `[T1.2]` citation opens the source passage and the PDF at that page, and Markdown/PDF export |
 | **Agent Monitor** | Planner decomposition, per-task retrieval results, retries, verifier decisions, and an event timeline. It records actions and outcomes only, never hidden reasoning |
-| **Evaluation Lab** | Recall@K, MRR, latency (mean and p95), citation accuracy, faithfulness and tokens for basic vector RAG, BM25, hybrid, hybrid with rerank, and the full multi-agent pipeline |
+| **Evaluation Lab** | Recall@K, MRR, latency (mean and p95), citation accuracy, gold-fact accuracy (independent), verifier pass rate (self-check) and tokens for basic vector RAG, BM25, hybrid, hybrid with rerank, and the full multi-agent pipeline |
 | **Overview / History / Settings** | Statistics computed from real data, run history with verdicts, and read-only configuration. API keys are never sent to the browser |
 | **UX** | Dark/light theme, responsive layout with a mobile drawer, and loading, empty and error states throughout |
 
@@ -65,19 +65,34 @@ The browser only ever talks to the Next.js server, which proxies `/api/*` to Fas
 
 ```mermaid
 flowchart TD
-    START((start)) --> P[Planner<br/>companies · years · topics → tasks]
-    P -->|Send × N| R1[Researcher T1]
-    P -->|Send × N| R2[Researcher T2]
-    P -->|Send × N| R3[Researcher …]
-    R1 & R2 & R3 --> AN[Business Analyst<br/>facts · calculations · interpretations]
+    START((start)) --> P[Planner<br/>companies · years · topics → tasks<br/>task limit, coverage, company validation]
+    P --> D{Dispatcher<br/>next batch of ≤ B tasks}
+    D -->|Send × ≤B| R1[Researcher T1]
+    D -->|Send × ≤B| R2[Researcher T2]
+    D -->|Send × ≤B| R3[Researcher …]
+    R1 & R2 & R3 -->|batch done| D
+    D -->|queue empty| AN[Business Analyst<br/>facts · calculations · interpretations<br/>units · years · conflicts]
     AN --> V{Verifier}
-    V -->|FAIL and retries left:<br/>Send flagged tasks with wider search| R1
-    V -->|PASS or budget spent| REP[Report Generator<br/>verified claims only]
+    V -->|FAIL and retries left:<br/>queue flagged tasks, wider search| D
+    V -->|PASS or budget spent| REP[Report Generator<br/>verified claims · coverage · data issues]
     REP --> END((end))
 ```
 
 * **Parallelism:** the planner's conditional edge returns one `Send("researcher", task)` per task. `evidence` is an `Annotated[list, operator.add]` channel, so parallel researchers append to it without overwriting each other.
-* **Retry loop:** if any claim fails, the verifier's conditional edge sends only the tasks behind the flagged claims back to the researcher. Each retry adds the original question to the query, doubles top-K, drops the year filter, and uses evidence ids like `T1r.3`. The retry budget is set by `MAX_VERIFICATION_RETRIES`.
+* **Batching:** a `dispatcher` node takes up to `MAX_PARALLEL_RESEARCHERS` tasks off the queue and fans them out with `Send`; when that batch finishes, it sends the next one. `max_concurrency` on the graph config enforces the same bound.
+* **Task limit:** the planner may produce at most `MAX_RESEARCH_TASKS` tasks. Anything beyond that, and any task naming a company that isn't in the library, is listed in the report's **Research coverage** card as *skipped* — never dropped silently, and never turned into an unfiltered search.
+* **Retry loop:** if any claim fails, the verifier queues only the tasks behind the flagged claims, and the dispatcher sends them back to the researchers. Each retry adds the original question to the query, doubles top-K, drops the fiscal-year chunk filter (the report-year filter is kept), and uses evidence ids like `T1r.3`. The retry budget is set by `MAX_VERIFICATION_RETRIES`.
+
+### Years: reporting year vs figure years
+
+An FY2025 annual report usually contains FY2023–FY2025 figures, so ConsultRAG keeps two kinds of year apart:
+
+| | Where it lives | How it is used |
+|---|---|---|
+| **Report year** (`FY2025`) | Document metadata, detected from page 1 or edited in Documents | Optional document filter ("Report year of documents") |
+| **Figure years** (`FY2023`, `FY2024`…) | Each chunk stores the years it *mentions*; each extracted metric has its own year | Chosen in Research Studio or read from the question ("in FY2024", "2023-24", "last three years"). Financial tasks search only chunks mentioning those years; the analyst then keeps only figures for those years and lists any missing year as a data issue |
+
+A chunk mentioning a year does not guarantee that it holds a figure for that year, which is why the analyst checks again and reports gaps. Years are stored as `FY<end year>`; `2023-24`, `FY24` and `2024` are all accepted.
 * **Observability:** every node writes structured events (`agent`, `status`, `message`, `data`) to SQLite, and the UI streams them over SSE.
 
 ### Retrieval pipeline
@@ -162,6 +177,8 @@ In Compose the backend uses the Qdrant server (`QDRANT_URL=http://qdrant:6333`).
 | `RERANKER_MODEL` | `cross-encoder/ms-marco-MiniLM-L6-v2` | Cross-encoder |
 | `CHUNK_SIZE_WORDS` / `CHUNK_OVERLAP_WORDS` | `180` / `40` | Chunking. Chunks never cross page boundaries |
 | `DEFAULT_TOP_K` | `6` | Passages per research task |
+| `MAX_RESEARCH_TASKS` | `24` | Planner cap. Tasks beyond it are reported as skipped |
+| `MAX_PARALLEL_RESEARCHERS` | `4` | Batch size: researchers running at once |
 | `MAX_VERIFICATION_RETRIES` | `1` | Verifier → researcher loops |
 | `VERIFIER_SUPPORT_THRESHOLD` | `0.35` | Minimum cosine similarity for semantic support |
 | `MAX_UPLOAD_MB` | `25` | Upload size limit |
@@ -205,20 +222,26 @@ Ollama options: `LLM_THINK` (default `false`, so qwen3 writes no hidden reasonin
 
 ## Evaluation
 
-`evaluation/datasets/consultrag_eval.json` contains 15 hand-labelled questions whose gold answers are `(document, page)` pairs, so they don't depend on how the text is chunked. To run it, use **Evaluation Lab → Run evaluation**, or call `POST /api/evaluation/run`.
+`evaluation/datasets/consultrag_eval.json` contains 15 hand-labelled questions whose gold answers are `(document, page)` pairs, so they don't depend on how the text is chunked. Eight questions also carry **gold facts**: answer values copied from the source documents (e.g. Northwind FY2025 revenue = 1,588.1). To run it, use **Evaluation Lab → Run evaluation**, or call `POST /api/evaluation/run`.
 
-Results measured on the bundled sample library (19 pages, extractive mode, K = 3, CPU):
+Two kinds of quality metric are reported and kept apart:
 
-| Strategy | Recall@3 | MRR | Mean latency | Citation acc. | Faithfulness* | Tokens |
-|---|---|---|---|---|---|---|
-| Basic vector RAG (dense) | 58.9% | 0.478 | 15 ms | — | — | — |
-| BM25 | 81.1% | 0.789 | 0.1 ms | — | — | — |
-| Hybrid (RRF) | 81.1% | 0.622 | 14 ms | — | — | — |
-| Hybrid + rerank | **86.7%** | 0.756 | 489 ms | — | — | — |
-| Multi-agent pipeline | **86.7%** | 0.778 | 387 ms† | 71.4% | 100% | 0 |
+* **Independent** — compared with hand-written labels: Recall@K, MRR, citation accuracy, and **gold-fact accuracy** (share of gold facts the verified report states correctly; facts stated with a different value count as *contradicted*).
+* **Self-check** — the **verifier pass rate** is the system grading its own claims against the passages it retrieved. It can be 100% while an answer is incomplete, so it is not a correctness score. (Earlier versions called this "faithfulness".)
 
-\* Faithfulness is the share of claims the verifier accepted. It is a **self-check, not human judgement**.
-† End-to-end time for one run of all agents.
+Results measured on the bundled sample library (19 pages, extractive mode, K = 3, CPU), 27 Nov 2026:
+
+| Strategy | Recall@3 | MRR | Mean latency | Citation acc. | Gold-fact acc. (independent) | Verifier pass (self-check) | Tokens |
+|---|---|---|---|---|---|---|---|
+| Basic vector RAG (dense) | 58.9% | 0.478 | 11 ms | — | — | — | — |
+| BM25 | 81.1% | 0.789 | 0.1 ms | — | — | — | — |
+| Hybrid (RRF) | 81.1% | 0.622 | 9 ms | — | — | — | — |
+| Hybrid + rerank | **86.7%** | 0.756 | 410 ms | — | — | — | — |
+| Multi-agent pipeline | **86.7%** | 0.778 | 307 ms† | 80.3% | 88.9% (8/9) | 100% | 0 |
+
+† End-to-end time for one run of all agents. Latencies vary from run to run.
+
+The missed gold fact is q04 (Aurora's diesel sensitivity, "USD 9 million"): the report did not state it. Citation accuracy was 71.4% for the previous version on the same machine and data, with identical retrieval. The change comes from the analyst now taking metric rows only from financial tasks; previously a risks or general task that happened to retrieve a highlights page produced off-topic figure claims. With 15 questions this is a small sample, not a general result.
 
 **How to read this honestly:** the library is tiny and number-heavy, so BM25 is very strong here, and MiniLM dense retrieval is weakest on pages that are mostly figures. Reranking gives the best recall, at the cost of about 0.5 s on CPU. These numbers show how to compare strategies; they are not a general benchmark. Run the lab on your own documents to get meaningful numbers.
 
@@ -253,12 +276,12 @@ consultrag/
 │   │   ├── retrieval/     models (embed/rerank) · vector_store (Qdrant) · bm25 · hybrid (RRF)
 │   │   ├── ingestion/     pdf.py (validate/extract/chunk) · service.py (pipeline)
 │   │   ├── services/      llm.py (providers, untrusted-evidence guard) · research.py (runs)
-│   │   ├── evaluation/    runner.py (Recall@K, MRR, latency, citation acc., faithfulness)
+│   │   ├── evaluation/    runner.py (Recall@K, MRR, latency, citation acc., gold-fact acc., verifier pass rate)
 │   │   ├── database/      db.py (SQLite schema + helpers)
 │   │   ├── models/        schemas.py (Pydantic contracts between agents)
 │   │   ├── api/routes.py  REST + SSE
 │   │   └── main.py
-│   └── tests/             38 pytest tests (ingestion, retrieval, agents, graph, API)
+│   └── tests/             82 pytest tests (ingestion, retrieval, years, planning, batching, financials, agents, graph, API, evaluation)
 ├── frontend/
 │   ├── app/               overview · documents · research · research/[id] · monitor · evaluation · history · settings
 │   ├── components/        run-view · report-view · evidence-panel · agent-timeline · sidebar · ui/ (shadcn-style)
@@ -272,7 +295,7 @@ consultrag/
 ## Testing
 
 ```bash
-cd backend && pytest            # 38 passed
+cd backend && pytest            # 82 passed
 cd frontend && npm run typecheck && npm run build
 ```
 The tests cover:
@@ -302,8 +325,10 @@ The tests cover:
 
 * Extractive mode's metric parser expects labelled rows such as `Revenue (USD million): FY2023 1,240.5, FY2024 …`, which is how many annual-report highlight sections are written but not all. Free-form tables need LLM mode. Scanned PDFs need OCR, which isn't included and is rejected with a clear error.
 * The LLM path is covered by tests with a scripted fake provider. Output quality with a real model depends on the model you configure.
-* Faithfulness is measured by the verifier itself, not by human graders.
-* Year filters apply to document-level metadata, i.e. the report's year, not to individual figures.
+* The verifier pass rate is a self-check. Only gold-fact accuracy is independent, and it covers 9 facts on fictional documents.
+* Figure-year filtering at retrieval is a "mentions this year" filter; narrative topics (risks, strategy) are not year-filtered because such passages rarely state a year. Report years come from page 1 and may need manual correction.
+* Metrics are compared only when name, basis, unit, currency, scale and period all match. There is no synonym mapping, so "Revenue" and "Revenue from operations" are never compared even when they mean the same thing, and no currency conversion is done.
+* Unknown companies are detected only when they are selected in the UI or named by the LLM planner. In extractive mode, a company named only in the question that isn't in the library is simply not matched.
 * Research jobs run in in-process threads. For multiple workers or many users, move them to a task queue (e.g. RQ or Celery).
 * There is no authentication. It is intended for local or single-user use.
 

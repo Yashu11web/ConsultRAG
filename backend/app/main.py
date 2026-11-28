@@ -19,6 +19,8 @@ log = logging.getLogger("consultrag")
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     db.init_db()
+    from app.ingestion.service import backfill_metadata
+    backfill_metadata()          # upgrade libraries indexed before per-chunk fiscal years existed
     # runs interrupted by a restart can never finish — mark them
     db.execute("UPDATE research_runs SET status='failed', error='Interrupted by server restart' "
                "WHERE status='running'")

@@ -18,6 +18,11 @@ function RunTrace({ runId }: { runId: string }) {
     task_id: string; company: string | null; topic: string; query: string;
   }[];
   const verifierEvents = events.filter((e) => e.agent === "verifier" && e.status !== "running");
+  const planData = events.find((e) => e.agent === "planner" && e.status === "completed")?.data ?? {};
+  const skipped = (planData.skipped_tasks ?? []) as { company: string | null; topic: string; reason: string }[];
+  const fyears = (planData.financial_years ?? []) as string[];
+  const ryears = (planData.report_years ?? []) as string[];
+  const batches = events.filter((e) => e.agent === "dispatcher");
   return (
     <div className="space-y-4">
       <Card>
@@ -32,8 +37,15 @@ function RunTrace({ runId }: { runId: string }) {
       </Card>
       <div className="grid gap-4 lg:grid-cols-2">
         <Card>
-          <CardHeader><CardTitle>Planner decomposition</CardTitle><CardDescription>Tasks dispatched in parallel</CardDescription></CardHeader>
-          <CardContent>
+          <CardHeader>
+            <CardTitle>Planner decomposition</CardTitle>
+            <CardDescription>
+              {batches.length ? `Dispatched in ${batches.length} batch(es) of parallel researchers` : "Tasks dispatched in parallel"}
+              {fyears.length > 0 && ` · figure years ${fyears.join(", ")} (${String(planData.year_source)})`}
+              {ryears.length > 0 && ` · reports ${ryears.join(", ")}`}
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-3">
             {tasks.length ? (
               <ul className="space-y-2 text-sm">
                 {tasks.map((t) => {
@@ -53,6 +65,12 @@ function RunTrace({ runId }: { runId: string }) {
                 })}
               </ul>
             ) : <p className="text-sm text-muted-foreground">Planning…</p>}
+            {skipped.length > 0 && (
+              <div className="rounded-md border border-warning/40 bg-warning/5 p-2 text-xs">
+                <div className="mb-1 font-medium text-warning">Not researched ({skipped.length})</div>
+                {skipped.map((s, i) => <div key={i}>{s.company ?? "All companies"} — {s.topic}: <span className="text-muted-foreground">{s.reason}</span></div>)}
+              </div>
+            )}
           </CardContent>
         </Card>
         <Card>

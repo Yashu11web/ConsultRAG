@@ -54,6 +54,8 @@ def settings_view():
         "default_top_k": s.default_top_k,
         "rrf_k": s.rrf_k,
         "max_verification_retries": s.max_verification_retries,
+        "max_research_tasks": s.max_research_tasks,
+        "max_parallel_researchers": s.max_parallel_researchers,
         "verifier_support_threshold": s.verifier_support_threshold,
         "max_upload_mb": s.max_upload_mb,
     }
@@ -72,7 +74,7 @@ async def upload(file: UploadFile = File(...), company: str | None = Form(None),
                                        (company or "").strip() or None, (financial_year or "").strip() or None)
     except ingestion.DuplicateDocument as d:
         raise HTTPException(409, f"Already uploaded as '{d.existing['name']}' ({d.existing['id']})")
-    except PDFError as e:
+    except ValueError as e:                     # PDFError and invalid metadata (e.g. year)
         raise HTTPException(422, str(e))
 
 
@@ -102,7 +104,10 @@ def document_chunks(doc_id: str, page: int | None = None):
 
 @router.patch("/documents/{doc_id}")
 def patch_document(doc_id: str, body: DocumentMetaUpdate):
-    d = ingestion.update_metadata(doc_id, body.company, body.financial_year)
+    try:
+        d = ingestion.update_metadata(doc_id, body.company, body.financial_year)
+    except ValueError as e:
+        raise HTTPException(422, str(e))
     if not d:
         raise HTTPException(404, "Document not found")
     return d
@@ -123,6 +128,24 @@ def document_file(doc_id: str):
         raise HTTPException(404, "File not found")
     return FileResponse(path, media_type="application/pdf",
                         headers={"Content-Disposition": f'inline; filename="{d["name"]}"'})
+
+
+@router.get("/library/years")
+def library_years():
+    """Two different year lists, kept apart on purpose:
+    report_years  — the year each indexed document reports on (document metadata)
+    fiscal_years  — years mentioned in indexed passages, up to the latest report year
+                    (future targets such as "FY2028" in an outlook are excluded)."""
+    reports = sorted({r["financial_year"] for r in db.rows(
+        "SELECT DISTINCT financial_year FROM documents WHERE status='indexed' AND financial_year IS NOT NULL")},
+        key=lambda y: int(y[2:]) if y[2:].isdigit() else 0)
+    latest = max((int(y[2:]) for y in reports if y[2:].isdigit()), default=None)
+    mentioned = set()
+    for r in db.rows("SELECT c.fiscal_years FROM chunks c JOIN documents d ON d.id=c.document_id "
+                     "WHERE d.status='indexed' AND c.fiscal_years IS NOT NULL AND c.fiscal_years != ''"):
+        mentioned.update(r["fiscal_years"].split(","))
+    fiscal = sorted((y for y in mentioned if latest is None or int(y[2:]) <= latest), key=lambda y: int(y[2:]))
+    return {"report_years": reports, "fiscal_years": fiscal}
 
 
 # ------------------------------------------------------------------ research

@@ -1,7 +1,7 @@
 "use client";
-import { AlertTriangle, Calculator, FileCheck2, Lightbulb, Quote, ShieldAlert } from "lucide-react";
+import { AlertTriangle, Calculator, CalendarRange, FileCheck2, Lightbulb, ListChecks, Quote, ShieldAlert } from "lucide-react";
 import { Bar, BarChart, CartesianGrid, Legend, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
-import type { MetricRow, Report, ReportClaim } from "@/lib/types";
+import type { CoverageRow, DataIssue, MetricRow, Report, ReportClaim } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -49,12 +49,16 @@ function ClaimItem({ c, onCite }: { c: ReportClaim; onCite: (id: string) => void
 const COLORS = ["hsl(226 71% 50%)", "hsl(16 80% 55%)", "hsl(152 55% 40%)", "hsl(280 55% 55%)"];
 
 function MetricChart({ rows }: { rows: MetricRow[] }) {
-  // Chart the first currency-like metric that several company/year points share.
+  // Chart one comparable group only: same metric name, basis and unit (never mixes currencies/scales).
   const byMetric = new Map<string, MetricRow[]>();
-  rows.forEach((r) => byMetric.set(r.metric, [...(byMetric.get(r.metric) ?? []), r]));
+  rows.forEach((r) => {
+    const k = `${r.metric}|${r.basis ?? ""}|${r.unit}`;
+    byMetric.set(k, [...(byMetric.get(k) ?? []), r]);
+  });
   const score = ([name, pts]: [string, MetricRow[]]) => pts.length + (/revenue|sales/i.test(name) ? 100 : 0);
-  const [metric, pts] = [...byMetric.entries()].sort((a, b) => score(b) - score(a))[0] ?? [];
-  if (!metric || pts.length < 2) return null;
+  const [key, pts] = [...byMetric.entries()].sort((a, b) => score(b) - score(a))[0] ?? [];
+  if (!key || pts.length < 2) return null;
+  const metric = pts[0].metric + (pts[0].basis ? ` (${pts[0].basis})` : "");
   const companies = [...new Set(pts.map((p) => p.company ?? "—"))];
   const years = [...new Set(pts.map((p) => p.financial_year))].sort();
   const data = years.map((y) => ({
@@ -82,14 +86,14 @@ function MetricChart({ rows }: { rows: MetricRow[] }) {
 
 function MetricTable({ rows, onCite }: { rows: MetricRow[]; onCite: (id: string) => void }) {
   const years = [...new Set(rows.map((r) => r.financial_year))].sort();
-  const keyOf = (r: MetricRow) => `${r.company ?? "—"}|${r.metric}|${r.unit}`;
+  const keyOf = (r: MetricRow) => `${r.company ?? "—"}|${r.metric}|${r.basis ?? ""}|${r.unit}`;
   const groups = new Map<string, MetricRow[]>();
   rows.forEach((r) => groups.set(keyOf(r), [...(groups.get(keyOf(r)) ?? []), r]));
   return (
     <Table>
       <THead>
         <TR>
-          <TH>Company</TH><TH>Metric</TH>
+          <TH>Company</TH><TH>Metric</TH><TH>Basis</TH>
           {years.map((y) => <TH key={y} className="text-right">{y}</TH>)}
           <TH>Source</TH>
         </TR>
@@ -99,15 +103,93 @@ function MetricTable({ rows, onCite }: { rows: MetricRow[]; onCite: (id: string)
           <TR key={k}>
             <TD className="whitespace-nowrap">{pts[0].company ?? "—"}</TD>
             <TD>{pts[0].metric} <span className="text-xs text-muted-foreground">({pts[0].unit || "value"})</span></TD>
+            <TD className="text-xs text-muted-foreground">{pts[0].basis ?? "—"}</TD>
             {years.map((y) => {
               const p = pts.find((x) => x.financial_year === y);
               return <TD key={y} className="text-right tabular-nums">{p ? p.value.toLocaleString(undefined, { maximumFractionDigits: 1 }) : "—"}</TD>;
             })}
-            <TD>{[...new Set(pts.map((p) => p.evidence_id))].map((id) => <Cite key={id} id={id} onCite={onCite} />)}</TD>
+            <TD className="whitespace-nowrap">
+              {[...new Map(pts.map((p) => [p.evidence_id, p])).values()].map((p) => (
+                <span key={p.evidence_id} className="inline-flex items-center">
+                  <Cite id={p.evidence_id} onCite={onCite} />
+                  {p.page_number != null && <span className="text-[10px] text-muted-foreground">p.{p.page_number}</span>}
+                </span>
+              ))}
+            </TD>
           </TR>
         ))}
       </TBody>
     </Table>
+  );
+}
+
+const STATUS_VARIANT: Record<CoverageRow["status"], "success" | "warning" | "destructive"> = {
+  researched: "success",
+  no_evidence: "warning",
+  skipped: "destructive",
+};
+
+function CoverageCard({ rows, limit }: { rows: CoverageRow[]; limit?: number | null }) {
+  const incomplete = rows.filter((r) => r.status !== "researched").length;
+  return (
+    <Card className={incomplete ? "border-warning/40" : undefined}>
+      <CardHeader>
+        <CardTitle className="flex items-center gap-2"><ListChecks className="size-4" /> Research coverage</CardTitle>
+        <CardDescription>
+          {incomplete
+            ? `${incomplete} of ${rows.length} requested company/topic tasks were not fully researched.`
+            : `All ${rows.length} requested company/topic tasks were researched.`}
+          {limit ? ` Task limit: ${limit}.` : ""}
+        </CardDescription>
+      </CardHeader>
+      <CardContent>
+        <ul className="grid gap-1.5 text-sm sm:grid-cols-2">
+          {rows.map((r, i) => (
+            <li key={i} className="flex items-start gap-2">
+              <Badge variant={STATUS_VARIANT[r.status]}>{r.status.replace("_", " ")}</Badge>
+              <span className="min-w-0">
+                {r.company ?? "All companies"} — {r.topic}
+                {r.detail && <span className="block text-[11px] text-muted-foreground">{r.detail}</span>}
+              </span>
+            </li>
+          ))}
+        </ul>
+      </CardContent>
+    </Card>
+  );
+}
+
+const ISSUE_LABEL: Record<DataIssue["kind"], string> = {
+  missing_year: "Missing year",
+  no_figures: "No figures",
+  conflict: "Conflicting values",
+  incompatible_units: "Incompatible units",
+  not_comparable: "Not comparable",
+  no_evidence: "Unsupported metric",
+  skipped_task: "Skipped task",
+  unknown_company: "Unknown company",
+};
+
+function DataIssuesCard({ issues, onCite }: { issues: DataIssue[]; onCite: (id: string) => void }) {
+  return (
+    <Card className="border-warning/40">
+      <CardHeader>
+        <CardTitle className="flex items-center gap-2"><AlertTriangle className="size-4 text-warning" /> Missing or conflicting evidence</CardTitle>
+        <CardDescription>Gaps are reported, never filled in. Conflicting years are excluded from calculations.</CardDescription>
+      </CardHeader>
+      <CardContent>
+        <ul className="space-y-2 text-sm">
+          {issues.map((i, n) => (
+            <li key={n} className="flex flex-wrap items-baseline gap-1.5">
+              <Badge variant={i.kind === "conflict" || i.kind === "incompatible_units" ? "destructive" : "warning"}>{ISSUE_LABEL[i.kind] ?? i.kind}</Badge>
+              <span className="font-medium">{[i.company, i.metric, i.financial_year].filter(Boolean).join(" · ")}</span>
+              <span className="text-muted-foreground">{i.detail}</span>
+              {i.evidence_ids.map((id) => <Cite key={id} id={id} onCite={onCite} />)}
+            </li>
+          ))}
+        </ul>
+      </CardContent>
+    </Card>
   );
 }
 
@@ -129,10 +211,19 @@ export function ReportView({ report, onCite }: { report: Report; onCite: (id: st
           </div>
           <CardTitle className="pt-2 text-base">Executive summary</CardTitle>
         </CardHeader>
-        <CardContent>
+        <CardContent className="space-y-3">
           <p className="text-sm leading-relaxed">{report.executive_summary}</p>
+          {report.methodology.year_scope && (
+            <div className="flex items-start gap-2 rounded-md bg-muted px-3 py-2 text-xs text-muted-foreground">
+              <CalendarRange className="mt-0.5 size-3.5 shrink-0" />
+              <span>{report.methodology.year_scope.note}</span>
+            </div>
+          )}
         </CardContent>
       </Card>
+
+      {report.coverage && report.coverage.length > 0 && <CoverageCard rows={report.coverage} limit={report.methodology.task_limit} />}
+      {report.data_issues && report.data_issues.length > 0 && <DataIssuesCard issues={report.data_issues} onCite={onCite} />}
 
       {report.metrics_table.length > 0 && (
         <Card>

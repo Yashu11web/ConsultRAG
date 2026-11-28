@@ -36,14 +36,17 @@ def _ensure() -> None:
             return
         _chunks = db.rows(
             "SELECT c.id, c.document_id, d.name AS document_name, c.page_number, c.section, "
-            "c.company, c.financial_year, c.text FROM chunks c JOIN documents d ON d.id = c.document_id "
+            "c.company, c.financial_year, c.fiscal_years, c.text FROM chunks c JOIN documents d ON d.id = c.document_id "
             "WHERE d.status = 'indexed'"
         )
+        for c in _chunks:                      # same shape as the Qdrant payload
+            c["fiscal_years"] = [y for y in (c["fiscal_years"] or "").split(",") if y]
         _index = BM25Okapi([tokenize(c["text"]) for c in _chunks]) if _chunks else None
         _built_version = _version
 
 
-def search(query: str, limit: int, document_ids=None, companies=None, years=None) -> list[tuple[dict, float]]:
+def search(query: str, limit: int, document_ids=None, companies=None, report_years=None,
+           fiscal_years=None) -> list[tuple[dict, float]]:
     _ensure()
     if _index is None:
         return []
@@ -59,7 +62,9 @@ def search(query: str, limit: int, document_ids=None, companies=None, years=None
             continue
         if companies and chunk["company"] not in companies:
             continue
-        if years and chunk["financial_year"] not in years:
+        if report_years and chunk["financial_year"] not in report_years:
+            continue
+        if fiscal_years and not set(fiscal_years) & set(chunk["fiscal_years"]):
             continue
         out.append((chunk, float(score)))
     out.sort(key=lambda x: x[1], reverse=True)

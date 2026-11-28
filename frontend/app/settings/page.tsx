@@ -62,6 +62,8 @@ export default function SettingsPage() {
               <Row k="Chunk size / overlap (words)" v={`${s.chunk_size_words} / ${s.chunk_overlap_words}`} />
               <Row k="Default top-K" v={s.default_top_k} />
               <Row k="RRF k" v={s.rrf_k} />
+              <Row k="Max research tasks per run" v={s.max_research_tasks} />
+              <Row k="Parallel researchers (batch size)" v={s.max_parallel_researchers} />
               <Row k="Max verification retries" v={s.max_verification_retries} />
               <Row k="Semantic support threshold" v={s.verifier_support_threshold} />
               <Row k="Max upload size" v={`${s.max_upload_mb} MB`} />

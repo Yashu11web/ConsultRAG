@@ -49,9 +49,11 @@ def dedupe(hits: list[Hit]) -> list[Hit]:
     return out
 
 
-def retrieve(query: str, top_k: int, method: str = "hybrid_rerank",
-             document_ids=None, companies=None, years=None) -> tuple[list[Hit], float]:
-    """Returns (hits, latency_ms)."""
+def retrieve(query: str, top_k: int, method: str = "hybrid_rerank", document_ids=None, companies=None,
+             report_years=None, fiscal_years=None) -> tuple[list[Hit], float]:
+    """Returns (hits, latency_ms).
+    report_years filters documents by reporting year; fiscal_years keeps only chunks
+    that mention one of those years (a mention, not a guarantee that a figure for it exists)."""
     if method not in METHODS:
         raise ValueError(f"unknown retrieval method {method}")
     s = get_settings()
@@ -59,14 +61,14 @@ def retrieve(query: str, top_k: int, method: str = "hybrid_rerank",
     t0 = time.perf_counter()
 
     if method == "bm25":
-        hits = [Hit(c, sc, "bm25") for c, sc in bm25.search(query, pool, document_ids, companies, years)]
+        hits = [Hit(c, sc, "bm25") for c, sc in bm25.search(query, pool, document_ids, companies, report_years, fiscal_years)]
     else:
         qv = models.embed([query])[0]
-        dense = vector_store.search(qv, pool, document_ids, companies, years)
+        dense = vector_store.search(qv, pool, document_ids, companies, report_years, fiscal_years)
         if method == "dense":
             hits = [Hit(c, sc, "dense") for c, sc in dense]
         else:
-            sparse = bm25.search(query, pool, document_ids, companies, years)
+            sparse = bm25.search(query, pool, document_ids, companies, report_years, fiscal_years)
             fused = rrf_fuse([[c for c, _ in dense], [c for c, _ in sparse]], s.rrf_k)
             hits = [Hit(c, sc, "hybrid_rrf") for c, sc in fused]
             if method == "hybrid_rerank" and hits:

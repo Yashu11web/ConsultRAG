@@ -1,21 +1,244 @@
 {
   "name": "ConsultRAG sample-library eval",
-  "description": "Hand-labelled questions over the fictional sample documents. Gold labels are (document file, page) pairs that contain the answer.",
+  "description": "Hand-labelled questions over the fictional sample documents. Gold labels are (document file, page) pairs that contain the answer. Some questions also carry gold_facts: answer values copied from the source documents (scripts/generate_sample_documents.py), used for the independent gold_fact_accuracy metric. Retrieval questions and page labels are unchanged.",
   "questions": [
-    {"id": "q01", "query": "What was Northwind Retail Group revenue in FY2025?", "relevant": [{"document": "northwind_retail_annual_report_2025.pdf", "page": 2}]},
-    {"id": "q02", "query": "Why did Aurora Logistics net income decline?", "relevant": [{"document": "aurora_logistics_annual_report_2025.pdf", "page": 2}]},
-    {"id": "q03", "query": "What are the principal risks facing Cobalt Energy?", "relevant": [{"document": "cobalt_energy_annual_report_2025.pdf", "page": 4}]},
-    {"id": "q04", "query": "How exposed is Aurora to diesel fuel prices?", "relevant": [{"document": "aurora_logistics_annual_report_2025.pdf", "page": 4}]},
-    {"id": "q05", "query": "What share of Northwind sales comes from online?", "relevant": [{"document": "northwind_retail_annual_report_2025.pdf", "page": 2}, {"document": "northwind_retail_annual_report_2025.pdf", "page": 5}]},
-    {"id": "q06", "query": "What installed capacity target does Cobalt have for FY2028?", "relevant": [{"document": "cobalt_energy_annual_report_2025.pdf", "page": 5}]},
-    {"id": "q07", "query": "How many stores did Northwind open and what happened to replenishment time?", "relevant": [{"document": "northwind_retail_annual_report_2025.pdf", "page": 3}]},
-    {"id": "q08", "query": "Which customers make up a large share of Aurora revenue?", "relevant": [{"document": "aurora_logistics_annual_report_2025.pdf", "page": 4}]},
-    {"id": "q09", "query": "What is the main bottleneck to new renewable capacity?", "relevant": [{"document": "sector_outlook_2025.pdf", "page": 4}, {"document": "cobalt_energy_annual_report_2025.pdf", "page": 4}, {"document": "cobalt_energy_annual_report_2025.pdf", "page": 3}]},
-    {"id": "q10", "query": "Why are logistics operating margins under pressure across the sector?", "relevant": [{"document": "sector_outlook_2025.pdf", "page": 3}, {"document": "aurora_logistics_annual_report_2025.pdf", "page": 2}]},
-    {"id": "q11", "query": "Northwind private label strategy and capital investment plan", "relevant": [{"document": "northwind_retail_annual_report_2025.pdf", "page": 5}]},
-    {"id": "q12", "query": "Aurora fleet electrification plans", "relevant": [{"document": "aurora_logistics_annual_report_2025.pdf", "page": 5}, {"document": "aurora_logistics_annual_report_2025.pdf", "page": 4}]},
-    {"id": "q13", "query": "What percentage of Cobalt project debt is floating rate?", "relevant": [{"document": "cobalt_energy_annual_report_2025.pdf", "page": 4}]},
-    {"id": "q14", "query": "How much market share have discount grocers gained?", "relevant": [{"document": "sector_outlook_2025.pdf", "page": 2}]},
-    {"id": "q15", "query": "Driver shortage impact on unfilled positions", "relevant": [{"document": "aurora_logistics_annual_report_2025.pdf", "page": 3}, {"document": "aurora_logistics_annual_report_2025.pdf", "page": 4}]}
+    {
+      "id": "q01",
+      "query": "What was Northwind Retail Group revenue in FY2025?",
+      "relevant": [
+        {
+          "document": "northwind_retail_annual_report_2025.pdf",
+          "page": 2
+        }
+      ],
+      "gold_facts": [
+        {
+          "type": "metric",
+          "company": "Northwind Retail Group",
+          "metric": "Revenue",
+          "financial_year": "FY2025",
+          "value": 1588.1
+        }
+      ]
+    },
+    {
+      "id": "q02",
+      "query": "Why did Aurora Logistics net income decline?",
+      "relevant": [
+        {
+          "document": "aurora_logistics_annual_report_2025.pdf",
+          "page": 2
+        }
+      ],
+      "gold_facts": [
+        {
+          "type": "metric",
+          "company": "Aurora Logistics Ltd",
+          "metric": "Net income",
+          "financial_year": "FY2023",
+          "value": 41.8
+        },
+        {
+          "type": "metric",
+          "company": "Aurora Logistics Ltd",
+          "metric": "Net income",
+          "financial_year": "FY2025",
+          "value": 29.9
+        }
+      ]
+    },
+    {
+      "id": "q03",
+      "query": "What are the principal risks facing Cobalt Energy?",
+      "relevant": [
+        {
+          "document": "cobalt_energy_annual_report_2025.pdf",
+          "page": 4
+        }
+      ]
+    },
+    {
+      "id": "q04",
+      "query": "How exposed is Aurora to diesel fuel prices?",
+      "relevant": [
+        {
+          "document": "aurora_logistics_annual_report_2025.pdf",
+          "page": 4
+        }
+      ],
+      "gold_facts": [
+        {
+          "type": "text",
+          "contains": "USD 9 million"
+        }
+      ]
+    },
+    {
+      "id": "q05",
+      "query": "What share of Northwind sales comes from online?",
+      "relevant": [
+        {
+          "document": "northwind_retail_annual_report_2025.pdf",
+          "page": 2
+        },
+        {
+          "document": "northwind_retail_annual_report_2025.pdf",
+          "page": 5
+        }
+      ],
+      "gold_facts": [
+        {
+          "type": "metric",
+          "company": "Northwind Retail Group",
+          "metric": "Online sales share",
+          "financial_year": "FY2025",
+          "value": 23.2
+        }
+      ]
+    },
+    {
+      "id": "q06",
+      "query": "What installed capacity target does Cobalt have for FY2028?",
+      "relevant": [
+        {
+          "document": "cobalt_energy_annual_report_2025.pdf",
+          "page": 5
+        }
+      ],
+      "gold_facts": [
+        {
+          "type": "text",
+          "contains": "6,000 MW"
+        }
+      ]
+    },
+    {
+      "id": "q07",
+      "query": "How many stores did Northwind open and what happened to replenishment time?",
+      "relevant": [
+        {
+          "document": "northwind_retail_annual_report_2025.pdf",
+          "page": 3
+        }
+      ],
+      "gold_facts": [
+        {
+          "type": "text",
+          "contains": "18 new stores"
+        }
+      ]
+    },
+    {
+      "id": "q08",
+      "query": "Which customers make up a large share of Aurora revenue?",
+      "relevant": [
+        {
+          "document": "aurora_logistics_annual_report_2025.pdf",
+          "page": 4
+        }
+      ]
+    },
+    {
+      "id": "q09",
+      "query": "What is the main bottleneck to new renewable capacity?",
+      "relevant": [
+        {
+          "document": "sector_outlook_2025.pdf",
+          "page": 4
+        },
+        {
+          "document": "cobalt_energy_annual_report_2025.pdf",
+          "page": 4
+        },
+        {
+          "document": "cobalt_energy_annual_report_2025.pdf",
+          "page": 3
+        }
+      ]
+    },
+    {
+      "id": "q10",
+      "query": "Why are logistics operating margins under pressure across the sector?",
+      "relevant": [
+        {
+          "document": "sector_outlook_2025.pdf",
+          "page": 3
+        },
+        {
+          "document": "aurora_logistics_annual_report_2025.pdf",
+          "page": 2
+        }
+      ]
+    },
+    {
+      "id": "q11",
+      "query": "Northwind private label strategy and capital investment plan",
+      "relevant": [
+        {
+          "document": "northwind_retail_annual_report_2025.pdf",
+          "page": 5
+        }
+      ]
+    },
+    {
+      "id": "q12",
+      "query": "Aurora fleet electrification plans",
+      "relevant": [
+        {
+          "document": "aurora_logistics_annual_report_2025.pdf",
+          "page": 5
+        },
+        {
+          "document": "aurora_logistics_annual_report_2025.pdf",
+          "page": 4
+        }
+      ]
+    },
+    {
+      "id": "q13",
+      "query": "What percentage of Cobalt project debt is floating rate?",
+      "relevant": [
+        {
+          "document": "cobalt_energy_annual_report_2025.pdf",
+          "page": 4
+        }
+      ],
+      "gold_facts": [
+        {
+          "type": "text",
+          "contains": "28%"
+        }
+      ]
+    },
+    {
+      "id": "q14",
+      "query": "How much market share have discount grocers gained?",
+      "relevant": [
+        {
+          "document": "sector_outlook_2025.pdf",
+          "page": 2
+        }
+      ],
+      "gold_facts": [
+        {
+          "type": "text",
+          "contains": "1.8 percentage points"
+        }
+      ]
+    },
+    {
+      "id": "q15",
+      "query": "Driver shortage impact on unfilled positions",
+      "relevant": [
+        {
+          "document": "aurora_logistics_annual_report_2025.pdf",
+          "page": 3
+        },
+        {
+          "document": "aurora_logistics_annual_report_2025.pdf",
+          "page": 4
+        }
+      ]
+    }
   ]
 }

@@ -1,5 +1,5 @@
 // All calls go to /api/* on the Next server, which proxies to FastAPI (see next.config.mjs).
-import type { DocumentRow, EvalResult, HistoryRow, Run, SettingsView, Stats } from "./types";
+import type { DocumentRow, EvalResult, HistoryRow, LibraryYears, Run, SettingsView, Stats } from "./types";
 
 export class ApiError extends Error {
   constructor(public status: number, message: string) {
@@ -53,9 +53,12 @@ export const api = {
     query: string;
     document_ids?: string[];
     companies?: string[];
+    financial_years?: string[];
+    report_years?: string[];
     top_k?: number;
     retrieval?: string;
   }) => req<{ run_id: string }>("/research", json(body)),
+  libraryYears: () => req<LibraryYears>("/library/years"),
   run: (id: string) => req<Run>(`/research/${id}`),
   history: () => req<HistoryRow[]>("/history"),
   deleteRun: (id: string) => req<void>(`/history/${id}`, { method: "DELETE" }),

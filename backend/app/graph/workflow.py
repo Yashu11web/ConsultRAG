@@ -1,10 +1,17 @@
 """LangGraph orchestration of the five agents.
 
-    START → planner ──Send×N──▶ researcher (parallel) → analyst → verifier
-                                      ▲                              │
-                                      └──── Send (retry tasks) ◀─────┤ FAIL & attempts left
-                                                                     ▼
-                                                                 reporter → END
+    START → planner → dispatcher ──Send×≤B──▶ researcher (parallel) ─┐
+                         ▲   │ queue empty                              │
+                         │   └──────────────▶ analyst → verifier        │
+                         └──────────── next batch ◀─────────────────────┘
+                         ▲                              │ FAIL & attempts left: queue retry tasks
+                         └──────────────────────────────┤
+                                                        ▼ PASS / budget spent
+                                                    reporter → END
+
+The dispatcher sends research tasks in batches of MAX_PARALLEL_RESEARCHERS (B)
+using LangGraph `Send`, so at most B researchers run at once however many tasks
+the planner produced; `max_concurrency` on the invoke config enforces the same bound.
 
 `evidence` uses an `operator.add` reducer, so parallel researchers append to one
 list without overwriting each other. Every node writes progress events to SQLite,
@@ -13,6 +20,7 @@ counts and outcomes.
 """
 from __future__ import annotations
 
+import math
 import operator
 import threading
 import time
@@ -22,6 +30,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Send
 
 from app.agents import analyst, planner, reporter, researcher, verifier
+from app.agents.common import fy_int
 from app.config import get_settings
 from app.database import db
 from app.models.schemas import Analysis, Evidence, ResearchPlan, ResearchTask, Verification
@@ -40,6 +49,9 @@ class ResearchState(TypedDict, total=False):
     verification: dict
     attempt: int
     report: dict
+    queue: list[dict]                # research items waiting: {"task": ..., "retry": bool}
+    in_flight: list[dict]            # the batch being sent right now
+    batch: int
 
 
 class ResearcherInput(TypedDict):
@@ -48,6 +60,7 @@ class ResearcherInput(TypedDict):
     config: dict
     task: dict
     retry: bool
+    batch: int
 
 
 # per-run token accounting (parallel nodes share one thread-safe Usage)
@@ -65,7 +78,8 @@ def pop_usage(run_id: str) -> Usage:
         return _usage.pop(run_id, Usage())
 
 
-def _library(config: dict) -> tuple[list[str], list[str]]:
+def _library(config: dict) -> tuple[list[str], list[str], list[str]]:
+    """(companies, reporting years, unknown requested companies) within the user's document scope."""
     sql = "SELECT DISTINCT company, financial_year FROM documents WHERE status='indexed'"
     params: tuple = ()
     if config.get("document_ids"):
@@ -73,35 +87,82 @@ def _library(config: dict) -> tuple[list[str], list[str]]:
         sql += f" AND id IN ({','.join('?' * len(ids))})"
         params = tuple(ids)
     rs = db.rows(sql, params)
+    if config.get("report_years"):
+        rs = [r for r in rs if r["financial_year"] in config["report_years"]]
     companies = sorted({r["company"] for r in rs if r["company"]})
-    years = sorted({r["financial_year"] for r in rs if r["financial_year"]})
+    years = sorted({r["financial_year"] for r in rs if r["financial_year"]}, key=fy_int)
+    unknown: list[str] = []
     if config.get("companies"):
-        companies = [c for c in companies if c in config["companies"]] or list(config["companies"])
-    return companies, years
+        unknown = [c for c in config["companies"] if c not in companies]
+        companies = [c for c in companies if c in config["companies"]]
+        if not companies:
+            raise ValueError(f"None of the selected companies are in the selected documents: {unknown}")
+    return companies, years, unknown
+
+
+def _item(state, task: dict, retry: bool, batch: int) -> dict:
+    return {"run_id": state["run_id"], "query": state["query"], "config": state["config"],
+            "task": task, "retry": retry, "batch": batch}
 
 
 # ------------------------------------------------------------------ nodes
 def planner_node(state: ResearchState) -> dict:
     run_id, query = state["run_id"], state["query"]
     db.add_event(run_id, "planner", "running", "Analysing the question and planning research tasks")
-    companies, years = _library(state["config"])
+    cfg = state["config"]
+    s = get_settings()
+    companies, years, unknown = _library(cfg)
     llm = get_llm()
     if llm:
-        plan = planner.plan_llm(llm, usage_for(run_id), query, companies, years)
+        draft = planner.plan_llm(llm, usage_for(run_id), query, companies, years)
     else:
-        plan = planner.plan_extractive(query, companies, years)
-    db.add_event(run_id, "planner", "completed",
-                 f"Created {len(plan.tasks)} research task(s)"
-                 + (f" across {len(plan.companies)} companies" if plan.companies else ""),
+        draft = planner.plan_extractive(query, companies, years)
+    plan = planner.finalize_plan(draft, companies, s.max_research_tasks, cfg.get("financial_years"),
+                                 cfg.get("report_years"), unknown)
+    if not plan.tasks:
+        reasons = "; ".join(f"{t.company or 'all'} / {t.topic}: {t.reason}" for t in plan.skipped_tasks)
+        raise ValueError(f"No research task could be run. {reasons}")
+    batches = math.ceil(len(plan.tasks) / s.max_parallel_researchers)
+    msg = (f"Created {len(plan.tasks)} research task(s)"
+           + (f" across {len(plan.companies)} companies" if plan.companies else "")
+           + f" in {batches} batch(es) of up to {s.max_parallel_researchers}")
+    if plan.financial_years:
+        msg += f"; target years {', '.join(plan.financial_years)} ({plan.year_source})"
+    db.add_event(run_id, "planner", "completed", msg,
                  {"tasks": [t.model_dump() for t in plan.tasks], "topics": plan.topics,
-                  "companies": plan.companies, "is_comparison": plan.is_comparison})
-    return {"plan": plan.model_dump(), "attempt": 0}
+                  "companies": plan.companies, "is_comparison": plan.is_comparison,
+                  "financial_years": plan.financial_years, "year_source": plan.year_source,
+                  "report_years": plan.report_years, "batches": batches,
+                  "skipped_tasks": [t.model_dump() for t in plan.skipped_tasks],
+                  "unresolved_companies": plan.unresolved_companies})
+    if plan.skipped_tasks:
+        db.add_event(run_id, "planner", "info",
+                     f"{len(plan.skipped_tasks)} requested task(s) NOT researched — reported as incomplete coverage",
+                     {"skipped_tasks": [t.model_dump() for t in plan.skipped_tasks]})
+    queue = [{"task": t.model_dump(), "retry": False} for t in plan.tasks]
+    return {"plan": plan.model_dump(), "attempt": 0, "queue": queue, "in_flight": [], "batch": 0}
 
 
-def fan_out(state: ResearchState) -> list[Send]:
-    plan = ResearchPlan.model_validate(state["plan"])
-    return [Send("researcher", {"run_id": state["run_id"], "query": state["query"], "config": state["config"],
-                                "task": t.model_dump(), "retry": False}) for t in plan.tasks]
+def dispatcher_node(state: ResearchState) -> dict:
+    """Takes the next batch off the queue. Runs once after the planner, once after each
+    completed batch of researchers, and again when the verifier queues retries."""
+    size = get_settings().max_parallel_researchers
+    queue = state.get("queue", [])
+    batch, rest = queue[:size], queue[size:]
+    n = state.get("batch", 0) + (1 if batch else 0)
+    if batch:
+        db.add_event(state["run_id"], "dispatcher", "info",
+                     f"Batch {n}: dispatching {len(batch)} research task(s) in parallel"
+                     f"{f', {len(rest)} queued' if rest else ''}",
+                     {"batch": n, "task_ids": [b["task"]["task_id"] for b in batch], "queued": len(rest)})
+    return {"queue": rest, "in_flight": batch, "batch": n}
+
+
+def route_dispatch(state: ResearchState):
+    batch = state.get("in_flight", [])
+    if batch:
+        return [Send("researcher", _item(state, b["task"], b["retry"], state["batch"])) for b in batch]
+    return "analyst"
 
 
 def researcher_node(inp: ResearcherInput) -> dict:
@@ -110,16 +171,22 @@ def researcher_node(inp: ResearcherInput) -> dict:
     label = f"researcher:{task.task_id}"
     db.add_event(run_id, label, "running",
                  f"{'Retrying with a wider search' if inp['retry'] else 'Searching'}: "
-                 f"{task.company or 'all companies'} — {task.topic}")
-    ev, ms = researcher.research(task, cfg["top_k"], cfg["retrieval"], cfg.get("document_ids"),
-                                 cfg.get("financial_years"), retry=inp["retry"], original_query=inp["query"],
-                                 companies=cfg.get("companies"))
+                 f"{task.company or 'all companies'} — {task.topic} (batch {inp.get('batch', 1)})")
+    ev, info = researcher.research(task, cfg["top_k"], cfg["retrieval"], cfg.get("document_ids"),
+                                   cfg.get("report_years"), retry=inp["retry"], original_query=inp["query"],
+                                   companies=cfg.get("companies"))
+    filters = []
+    if info.fiscal_year_filter:
+        filters.append(f"chunks mentioning {', '.join(info.fiscal_year_filter)}")
+    if info.report_year_filter:
+        filters.append(f"reports for {', '.join(info.report_year_filter)}")
     db.add_event(run_id, label, "completed",
                  f"Found {len(ev)} passage(s) from {len({e.document_id for e in ev})} document(s) "
-                 f"in {ms:.0f} ms",
-                 {"evidence_ids": [e.evidence_id for e in ev], "retrieval_ms": round(ms, 1),
+                 f"in {info.latency_ms:.0f} ms" + (f" [filters: {'; '.join(filters)}]" if filters else ""),
+                 {"evidence_ids": [e.evidence_id for e in ev], "retrieval_ms": round(info.latency_ms, 1),
+                  "fiscal_year_filter": info.fiscal_year_filter, "report_year_filter": info.report_year_filter,
                   "pages": sorted({f"{e.document_name} p.{e.page_number}" for e in ev})})
-    return {"evidence": [e.model_dump() for e in ev], "retrieval_ms": [ms]}
+    return {"evidence": [e.model_dump() for e in ev], "retrieval_ms": [info.latency_ms]}
 
 
 def analyst_node(state: ResearchState) -> dict:
@@ -139,7 +206,9 @@ def analyst_node(state: ResearchState) -> dict:
     kinds = {k: sum(c.kind == k for c in a.claims) for k in ("fact", "computed", "interpretation")}
     db.add_event(run_id, "analyst", "completed",
                  f"Produced {len(a.claims)} claims ({kinds['fact']} facts, {kinds['computed']} calculations, "
-                 f"{kinds['interpretation']} interpretations) and {len(a.metrics)} metrics", kinds)
+                 f"{kinds['interpretation']} interpretations) and {len(a.metrics)} metrics"
+                 + (f"; {len(a.issues)} data issue(s) reported" if a.issues else ""),
+                 {**kinds, "issues": [i.model_dump() for i in a.issues]})
     return {"analysis": a.model_dump()}
 
 
@@ -159,17 +228,13 @@ def verifier_node(state: ResearchState) -> dict:
     db.add_event(run_id, "verifier", "completed" if v.verdict == "PASS" else "info", msg,
                  {"verdict": v.verdict, "flagged": [c.model_dump() for c in v.checks if not c.supported],
                   "retry_task_ids": v.retry_task_ids if will_retry else []})
-    return {"verification": v.model_dump(), "attempt": attempt + 1}
+    queue = [{"task": t.model_dump(), "retry": True} for t in plan.tasks if t.task_id in v.retry_task_ids] \
+        if will_retry else []
+    return {"verification": v.model_dump(), "attempt": attempt + 1, "queue": queue}
 
 
 def route_after_verify(state: ResearchState):
-    v = Verification.model_validate(state["verification"])
-    if v.verdict == "FAIL" and v.attempt < get_settings().max_verification_retries and v.retry_task_ids:
-        plan = ResearchPlan.model_validate(state["plan"])
-        tasks = [t for t in plan.tasks if t.task_id in v.retry_task_ids]
-        return [Send("researcher", {"run_id": state["run_id"], "query": state["query"], "config": state["config"],
-                                    "task": t.model_dump(), "retry": True}) for t in tasks]
-    return "reporter"
+    return "dispatcher" if state.get("queue") else "reporter"
 
 
 def reporter_node(state: ResearchState) -> dict:
@@ -190,15 +255,17 @@ def reporter_node(state: ResearchState) -> dict:
 def build_graph():
     g = StateGraph(ResearchState)
     g.add_node("planner", planner_node)
+    g.add_node("dispatcher", dispatcher_node)
     g.add_node("researcher", researcher_node)
     g.add_node("analyst", analyst_node)
     g.add_node("verifier", verifier_node)
     g.add_node("reporter", reporter_node)
     g.add_edge(START, "planner")
-    g.add_conditional_edges("planner", fan_out, ["researcher"])
-    g.add_edge("researcher", "analyst")
+    g.add_edge("planner", "dispatcher")
+    g.add_conditional_edges("dispatcher", route_dispatch, ["researcher", "analyst"])
+    g.add_edge("researcher", "dispatcher")
     g.add_edge("analyst", "verifier")
-    g.add_conditional_edges("verifier", route_after_verify, ["researcher", "reporter"])
+    g.add_conditional_edges("verifier", route_after_verify, ["dispatcher", "reporter"])
     g.add_edge("reporter", END)
     return g.compile()
 
@@ -214,9 +281,12 @@ def graph():
 
 
 def run_graph(run_id: str, query: str, config: dict, mode: str) -> dict[str, Any]:
+    s = get_settings()
     t0 = time.perf_counter()
+    batches = math.ceil(s.max_research_tasks / s.max_parallel_researchers)
     final = graph().invoke({"run_id": run_id, "query": query, "config": config, "mode": mode,
                             "evidence": [], "retrieval_ms": []},
-                           {"recursion_limit": 40})
+                           {"recursion_limit": 12 + 2 * (batches + 1) * (s.max_verification_retries + 1) + 6,
+                            "max_concurrency": s.max_parallel_researchers})
     final["latency_ms"] = (time.perf_counter() - t0) * 1000
     return final

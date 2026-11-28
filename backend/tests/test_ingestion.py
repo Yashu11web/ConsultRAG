@@ -50,7 +50,7 @@ def test_detect_years():
 def test_library_metadata(library):
     d = library["northwind_retail_annual_report_2025.pdf"]
     assert d["status"] == "indexed" and d["pages"] == 5
-    assert d["company"] == "Northwind Retail Group" and d["financial_year"] == "2025"
+    assert d["company"] == "Northwind Retail Group" and d["financial_year"] == "FY2025"   # canonical reporting year
 
 
 def test_duplicate_upload_rejected(library):

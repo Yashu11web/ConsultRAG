@@ -37,7 +37,8 @@ CREATE TABLE IF NOT EXISTS chunks (
     page_number INTEGER NOT NULL,
     section TEXT,
     company TEXT,
-    financial_year TEXT,
+    financial_year TEXT,           -- reporting year of the parent document
+    fiscal_years TEXT,             -- comma-separated fiscal years MENTIONED in this chunk
     text TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_chunks_doc ON chunks(document_id);
@@ -99,6 +100,8 @@ def init_db() -> None:
         cols = {r[1] for r in conn.execute("PRAGMA table_info(research_runs)")}
         if "origin" not in cols:      # migrate databases created before the column existed
             conn.execute("ALTER TABLE research_runs ADD COLUMN origin TEXT NOT NULL DEFAULT 'user'")
+        if "fiscal_years" not in {r[1] for r in conn.execute("PRAGMA table_info(chunks)")}:
+            conn.execute("ALTER TABLE chunks ADD COLUMN fiscal_years TEXT")   # backfilled by ingestion
         conn.commit()
         conn.close()
         _initialized_for = path

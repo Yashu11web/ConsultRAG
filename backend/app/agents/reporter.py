@@ -9,7 +9,7 @@ from __future__ import annotations
 import io
 from collections import defaultdict
 
-from app.models.schemas import Analysis, Evidence, ResearchPlan, Verification
+from app.models.schemas import Analysis, DataIssue, Evidence, ResearchPlan, Verification
 from app.services.llm import LLMProvider, Usage
 
 KIND_LABEL = {"fact": "Reported fact", "computed": "Calculated", "interpretation": "Analyst interpretation"}
@@ -23,6 +23,35 @@ def _references(evidence: list[Evidence], used: set[str]) -> list[dict]:
                          "document_name": e.document_name, "page_number": e.page_number,
                          "company": e.company, "excerpt": e.text[:300]})
     return refs
+
+
+def coverage(plan: ResearchPlan, evidence: list[Evidence]) -> list[dict]:
+    """Every requested (company, topic) pair and what happened to it — nothing silently dropped."""
+    got = {e.task_id for e in evidence}
+    rows = [{"task_id": t.task_id, "company": t.company, "topic": t.topic,
+             "status": "researched" if t.task_id in got else "no_evidence",
+             "detail": "" if t.task_id in got else "retrieval returned no passages (including after retry)"}
+            for t in plan.tasks]
+    rows += [{"task_id": None, "company": s.company, "topic": s.topic, "status": "skipped", "detail": s.reason}
+             for s in plan.skipped_tasks]
+    return rows
+
+
+def year_scope(plan: ResearchPlan) -> dict:
+    fy = plan.financial_years
+    notes = []
+    if plan.report_years:
+        notes.append(f"Documents restricted to reports for {', '.join(plan.report_years)} (document-level "
+                     "reporting year). A report usually also contains comparative figures for earlier years.")
+    if fy:
+        notes.append(f"Target figure years {', '.join(fy)} ({'selected by the user' if plan.year_source == 'user' else 'taken from the question'}). "
+                     "Financial searches kept passages that mention these years; extracted figures were then "
+                     "filtered by their own year. A passage mentioning a year does not guarantee a figure for it — "
+                     "missing years are listed under data issues.")
+    else:
+        notes.append("No year restriction: all years found in the evidence were used.")
+    return {"financial_years": fy, "year_source": plan.year_source, "report_years": plan.report_years,
+            "note": " ".join(notes)}
 
 
 def build_report(query: str, plan: ResearchPlan, analysis: Analysis, verification: Verification,
@@ -95,6 +124,23 @@ def build_report(query: str, plan: ResearchPlan, analysis: Analysis, verificatio
         limitations.append(f"Research tasks {', '.join(missing)} still had weak evidence after retries.")
     limitations.append("Analysis covers only the uploaded documents; it is not independent financial advice.")
 
+    cov = coverage(plan, evidence)
+    issues: list[DataIssue] = list(analysis.issues)
+    for c in plan.unresolved_companies:
+        issues.append(DataIssue(kind="unknown_company", company=c,
+                                detail="Requested company is not in the selected documents; not researched."))
+    incomplete = [r for r in cov if r["status"] != "researched"]
+    if incomplete:
+        limitations.insert(0, f"Coverage is incomplete: {len(incomplete)} of {len(cov)} requested "
+                              "company/topic task(s) were skipped or found no evidence (see Coverage).")
+    n_missing = sum(i.kind == "missing_year" for i in issues)
+    n_conflict = sum(i.kind in ("conflict", "incompatible_units") for i in issues)
+    if n_missing or n_conflict:
+        limitations.append(f"Financial evidence: {n_missing} metric(s) with missing years and {n_conflict} "
+                           "conflicting or unit-incompatible metric(s) — see Data issues.")
+    scope = year_scope(plan)
+    limitations.append(scope["note"])
+
     used = {i for c in ok_claims for i in c.evidence_ids}
     return {
         "title": f"Research report: {query[:90]}",
@@ -107,6 +153,8 @@ def build_report(query: str, plan: ResearchPlan, analysis: Analysis, verificatio
             "companies": companies,
             "financial_years": plan.financial_years,
             "verification_attempts": verification.attempt + 1,
+            "task_limit": plan.task_limit,
+            "year_scope": scope,
             "description": ("A planner split the question into research tasks that ran in parallel. "
                             f"Each task retrieved evidence with {retrieval} retrieval. The analyst separated "
                             "reported facts, calculations and interpretations; the verifier checked every "
@@ -119,6 +167,8 @@ def build_report(query: str, plan: ResearchPlan, analysis: Analysis, verificatio
         "opportunities": strategy,
         "recommendations": {"source": rec_label, "items": recommendations},
         "limitations": limitations,
+        "coverage": cov,
+        "data_issues": [i.model_dump() for i in issues],
         "verification": {"verdict": verification.verdict, "checked": verification.checked,
                          "supported": verification.supported, "flagged": verification.flagged},
         "flagged_claims": [as_dict(c) for c in bad_claims],
@@ -136,13 +186,26 @@ def to_markdown(r: dict) -> str:
     for t in r["methodology"]["tasks"]:
         out.append(f"- **{t['task_id']}** {t.get('company') or 'All companies'} — {t['topic']}")
     out.append("")
+    ys = r["methodology"].get("year_scope")
+    if ys:
+        out += [f"*Year scope:* {ys['note']}", ""]
+    if r.get("coverage"):
+        out += ["## Coverage", "", "| Task | Company | Topic | Status | Detail |", "|---|---|---|---|---|"]
+        out += [f"| {c['task_id'] or '—'} | {c['company'] or 'All'} | {c['topic']} | {c['status']} | {c['detail']} |"
+                for c in r["coverage"]] + [""]
     if r["metrics_table"]:
-        out += ["## Key metrics", "", "| Company | Metric | Year | Value | Unit | Source |",
-                "|---|---|---|---|---|---|"]
+        out += ["## Key metrics", "", "| Company | Metric | Basis | Year | Value | Unit | Source |",
+                "|---|---|---|---|---|---|---|"]
         for m in r["metrics_table"]:
-            out.append(f"| {m['company'] or ''} | {m['metric']} | {m['financial_year']} | "
-                       f"{m['value']:,.1f} | {m['unit']} | [{m['evidence_id']}] |")
+            src = f"[{m['evidence_id']}]" + (f" {m.get('document_name')} p.{m.get('page_number')}"
+                                             if m.get("page_number") else "")
+            out.append(f"| {m['company'] or ''} | {m['metric']} | {m.get('basis') or '—'} | {m['financial_year']} | "
+                       f"{m['value']:,.1f} | {m['unit']} | {src} |")
         out.append("")
+    if r.get("data_issues"):
+        out += ["## Data issues (missing, conflicting or non-comparable evidence)", ""]
+        out += [f"- **{i['kind'].replace('_', ' ')}** — {i.get('company') or ''} {i.get('metric') or ''} "
+                f"{i.get('financial_year') or ''}: {i['detail']}".replace("  ", " ") for i in r["data_issues"]] + [""]
     out += ["## Findings", ""]
     for topic, items in r["findings"].items():
         out += [f"### {topic.title()}", ""]
@@ -187,16 +250,30 @@ def to_pdf(r: dict) -> bytes:
                small), Spacer(1, 6),
              P("Executive summary", h2), P(r["executive_summary"]),
              P("Methodology", h2), P(r["methodology"]["description"])]
+    ys = r["methodology"].get("year_scope")
+    if ys:
+        story.append(P(f"Year scope: {ys['note']}", small))
+    if r.get("coverage"):
+        story.append(P("Coverage", h2))
+        for c in r["coverage"]:
+            story.append(P(f"• {c['company'] or 'All companies'} — {c['topic']}: {c['status']}"
+                           + (f" ({c['detail']})" if c["detail"] else ""), small))
     if r["metrics_table"]:
         story.append(P("Key metrics", h2))
-        data = [["Company", "Metric", "Year", "Value", "Unit", "Src"]] + [
-            [m["company"] or "", m["metric"], m["financial_year"], f"{m['value']:,.1f}", m["unit"], m["evidence_id"]]
+        data = [["Company", "Metric", "Basis", "Year", "Value", "Unit", "Src"]] + [
+            [m["company"] or "", m["metric"], m.get("basis") or "—", m["financial_year"], f"{m['value']:,.1f}",
+             m["unit"], f"{m['evidence_id']} p.{m.get('page_number') or '?'}"]
             for m in r["metrics_table"]]
-        t = Table(data, repeatRows=1, colWidths=[38 * mm, 38 * mm, 18 * mm, 24 * mm, 30 * mm, 18 * mm])
+        t = Table(data, repeatRows=1, colWidths=[34 * mm, 30 * mm, 20 * mm, 16 * mm, 22 * mm, 24 * mm, 22 * mm])
         t.setStyle(TableStyle([("FONTSIZE", (0, 0), (-1, -1), 8),
                                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#e0e7ff")),
                                ("GRID", (0, 0), (-1, -1), 0.3, colors.HexColor("#cbd5e1"))]))
         story.append(t)
+    if r.get("data_issues"):
+        story.append(P("Data issues (missing, conflicting or non-comparable evidence)", h2))
+        for i in r["data_issues"]:
+            story.append(P(f"• {i['kind'].replace('_', ' ')}: {i.get('company') or ''} {i.get('metric') or ''} "
+                           f"{i.get('financial_year') or ''} — {i['detail']}", small))
     story.append(P("Findings", h2))
     for topic, items in r["findings"].items():
         story.append(P(topic.title(), ParagraphStyle("h3", parent=body, fontName="Helvetica-Bold")))

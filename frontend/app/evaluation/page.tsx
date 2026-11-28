@@ -90,7 +90,10 @@ export default function EvaluationPage() {
                   <TR>
                     <TH>Strategy</TH><TH className="text-right">Recall@K</TH><TH className="text-right">MRR</TH>
                     <TH className="text-right">Latency (mean)</TH><TH className="text-right">Latency (p95)</TH>
-                    <TH className="text-right">Citation acc.</TH><TH className="text-right">Faithfulness</TH><TH className="text-right">Tokens/run</TH>
+                    <TH className="text-right">Citation acc.</TH>
+                    <TH className="text-right" title="Independent: compared with hand-labelled answers">Gold-fact acc. <span className="font-normal">(independent)</span></TH>
+                    <TH className="text-right" title="The system's own verifier grading its claims">Verifier pass <span className="font-normal">(self-check)</span></TH>
+                    <TH className="text-right">Tokens/run</TH>
                   </TR>
                 </THead>
                 <TBody>
@@ -102,7 +105,11 @@ export default function EvaluationPage() {
                       <TD className="text-right tabular-nums">{fmtMs(v.latency_ms)}</TD>
                       <TD className="text-right tabular-nums">{fmtMs(v.latency_p95_ms)}</TD>
                       <TD className="text-right tabular-nums">{fmtPct(v.citation_accuracy, 1)}</TD>
-                      <TD className="text-right tabular-nums">{fmtPct(v.faithfulness, 1)}</TD>
+                      <TD className="text-right tabular-nums" title={v.gold_facts ? `${v.gold_facts.correct} correct · ${v.gold_facts.contradicted} contradicted · ${v.gold_facts.absent} absent of ${v.gold_facts.total}` : undefined}>
+                        {fmtPct(v.gold_fact_accuracy, 1)}
+                        {v.gold_facts && <span className="block text-[10px] text-muted-foreground">{v.gold_facts.correct}/{v.gold_facts.total} facts</span>}
+                      </TD>
+                      <TD className="text-right tabular-nums text-muted-foreground">{fmtPct(v.verifier_pass_rate ?? v.faithfulness, 1)}</TD>
                       <TD className="text-right tabular-nums">{v.tokens == null ? "—" : Math.round(v.tokens).toLocaleString()}</TD>
                     </TR>
                   ))}
@@ -124,11 +131,27 @@ export default function EvaluationPage() {
             </CardContent>
           </Card>
           <Card>
-            <CardHeader><CardTitle>How each metric is measured</CardTitle></CardHeader>
+            <CardHeader>
+              <CardTitle>How each metric is measured</CardTitle>
+              <CardDescription>
+                <b>Independent</b> metrics compare against hand-written labels. The <b>verifier pass rate</b> is the system checking
+                its own claims against the passages it retrieved — it can be 100% for an incomplete answer, so it is not a correctness score.
+              </CardDescription>
+            </CardHeader>
             <CardContent>
               <dl className="grid gap-2 text-sm sm:grid-cols-2">
                 {Object.entries(res.notes).map(([k, v]) => (
-                  <div key={k}><dt className="font-mono text-xs font-medium">{k}</dt><dd className="text-muted-foreground">{v}</dd></div>
+                  <div key={k}>
+                    <dt className="flex items-center gap-1.5 font-mono text-xs font-medium">
+                      {k}
+                      {res.metric_kind?.[k] && (
+                        <Badge variant={res.metric_kind[k] === "self_check" ? "warning" : res.metric_kind[k] === "independent" ? "success" : "outline"}>
+                          {res.metric_kind[k].replace("_", "-")}
+                        </Badge>
+                      )}
+                    </dt>
+                    <dd className="text-muted-foreground">{v}</dd>
+                  </div>
                 ))}
               </dl>
             </CardContent>

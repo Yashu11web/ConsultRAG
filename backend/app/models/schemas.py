@@ -3,7 +3,9 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+from app.agents.common import normalize_fy_list
 
 
 # ---------------------------------------------------------------- retrieval
@@ -28,15 +30,28 @@ class ResearchTask(BaseModel):
     query: str
     topic: str
     company: str | None = None
-    financial_year: str | None = None
+    # Target fiscal years of the figures this task looks for (canonical "FY2024").
+    # Used as a chunk-level "mentions this year" filter for financial tasks.
+    financial_years: list[str] = Field(default_factory=list)
+
+
+class SkippedTask(BaseModel):
+    company: str | None
+    topic: str
+    reason: str
 
 
 class ResearchPlan(BaseModel):
     companies: list[str] = Field(default_factory=list)
-    financial_years: list[str] = Field(default_factory=list)
+    financial_years: list[str] = Field(default_factory=list)   # figure-level target years
+    year_source: Literal["user", "query", "none"] = "none"
+    report_years: list[str] = Field(default_factory=list)      # document-level reporting-year filter
     topics: list[str] = Field(default_factory=list)
     is_comparison: bool = False
     tasks: list[ResearchTask]
+    skipped_tasks: list[SkippedTask] = Field(default_factory=list)
+    unresolved_companies: list[str] = Field(default_factory=list)
+    task_limit: int | None = None
 
 
 # ---------------------------------------------------------------- analyst
@@ -45,8 +60,27 @@ class Metric(BaseModel):
     metric: str
     financial_year: str
     value: float
-    unit: str = ""
+    unit: str = ""                         # unit text as written, e.g. "USD million", "%", "MW"
     evidence_id: str
+    # structured unit information (filled by app.agents.financials.parse_unit)
+    unit_kind: Literal["currency", "percent", "quantity", "unknown"] = "unknown"
+    currency: str | None = None            # ISO-like code: USD, INR, EUR, GBP …
+    scale: str | None = None               # thousand | lakh | million | crore | billion
+    basis: Literal["consolidated", "standalone"] | None = None
+    document_id: str | None = None
+    document_name: str | None = None
+    page_number: int | None = None
+
+
+class DataIssue(BaseModel):
+    """Missing, conflicting or non-comparable financial evidence, reported to the reader."""
+    kind: Literal["missing_year", "no_figures", "conflict", "incompatible_units", "not_comparable",
+                  "no_evidence", "skipped_task", "unknown_company"]
+    company: str | None = None
+    metric: str | None = None
+    financial_year: str | None = None
+    detail: str
+    evidence_ids: list[str] = Field(default_factory=list)
 
 
 class Claim(BaseModel):
@@ -64,6 +98,7 @@ class Claim(BaseModel):
 class Analysis(BaseModel):
     claims: list[Claim]
     metrics: list[Metric] = Field(default_factory=list)
+    issues: list[DataIssue] = Field(default_factory=list)
 
 
 # ---------------------------------------------------------------- verifier
@@ -90,11 +125,18 @@ class ResearchRequest(BaseModel):
     query: str = Field(min_length=3, max_length=2000)
     document_ids: list[str] | None = None
     companies: list[str] | None = None
-    financial_years: list[str] | None = None
+    financial_years: list[str] | None = None   # figure years to analyse, e.g. ["FY2024", "2023-24"]
+    report_years: list[str] | None = None      # restrict to documents whose reporting year is listed
     top_k: int = Field(default=6, ge=1, le=30)
     retrieval: Literal["dense", "bm25", "hybrid", "hybrid_rerank"] = "hybrid_rerank"
+
+    @field_validator("financial_years", "report_years")
+    @classmethod
+    def _canonical_years(cls, v):
+        """'2024', 'FY24', '2023-24' → 'FY2024'; unparseable values are a 422, not silently ignored."""
+        return normalize_fy_list(v) or None if v else None
 
 
 class DocumentMetaUpdate(BaseModel):
     company: str | None = None
-    financial_year: str | None = None
+    financial_year: str | None = None          # the document's REPORTING year (e.g. FY2025 annual report)
