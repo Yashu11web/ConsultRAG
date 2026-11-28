@@ -15,9 +15,11 @@ from __future__ import annotations
 
 from app.agents.common import numbers_in
 from app.config import get_settings
-from app.models.schemas import Analysis, ClaimCheck, Evidence, Verification
+from pydantic import ValidationError
+
+from app.models.schemas import Analysis, ClaimCheck, Evidence, LLMCritique, LLMCritiqueItem, Verification
 from app.retrieval import models
-from app.services.llm import LLMProvider, Usage, evidence_block
+from app.services.llm import LLMError, LLMProvider, Usage
 
 
 def _close(a: float, b: float, tol: float = 0.051) -> bool:
@@ -74,7 +76,9 @@ def deterministic_checks(analysis: Analysis, evidence: list[Evidence]) -> list[C
 
         # facts (and free-text interpretations): numbers, then text support
         bad = [n for n in numbers_in(c.text) if not any(_close(n, x) for x in ev_nums)]
-        if bad and c.kind == "fact":
+        if c.kind == "interpretation":          # may reuse verified computed results, but invent nothing
+            bad = [n for n in bad if not any(_close(n, r, 0.15) for r in computed_results)]
+        if bad and (c.kind == "fact" or c.origin == "llm"):
             checks.append(ClaimCheck(claim_id=c.claim_id, supported=False, method="numbers",
                                      reason=f"numbers not found in cited evidence: {bad[:5]}"))
             continue
@@ -91,31 +95,78 @@ def deterministic_checks(analysis: Analysis, evidence: list[Evidence]) -> list[C
     return checks
 
 
-JUDGE_SYSTEM = """You are the verification agent. For each claim decide whether the cited
-evidence DIRECTLY supports it (numbers, entities and direction must match).
-Interpretations are supported only if the facts they rely on are in the evidence.
-Return JSON: {"results":[{"claim_id":"C1","supported":true,"reason":"..."}]}"""
+CRITIC_SYSTEM = """You are the verification critic. For each claim, check it against the passages it cites.
+verdict "supported": the passages directly state it (for an interpretation: the cited facts justify it).
+verdict "unsupported": the passages contradict it, or it adds facts/numbers they do not contain.
+verdict "insufficient": the passages are related but do not establish it.
+reason: one short sentence (max 25 words) naming the decisive point. No other commentary."""
 
 
-def llm_judge(llm: LLMProvider, usage: Usage, analysis: Analysis, evidence: list[Evidence]) -> dict[str, dict]:
-    claims = "\n".join(f'{c.claim_id} [{c.kind}] cites {c.evidence_ids}: {c.text}' for c in analysis.claims)
-    data = llm.complete_json(JUDGE_SYSTEM, f"Claims:\n{claims}\n\nEvidence:\n{evidence_block(evidence)}", usage)
-    return {r["claim_id"]: r for r in data.get("results", []) if "claim_id" in r}
+def llm_critique(llm: LLMProvider, usage: Usage | None, claims: list, evidence: list[Evidence],
+                 chars: int = 600) -> dict[str, LLMCritiqueItem]:
+    """Structured critique of `claims`, showing only the passages they cite."""
+    ev = {e.evidence_id: e for e in evidence}
+    cited = sorted({i for c in claims for i in c.evidence_ids if i in ev})
+    passages = "\n".join(f'<evidence id="{i}" page="{ev[i].page_number}">{" ".join(ev[i].text.split())[:chars]}'
+                         f"</evidence>" for i in cited)
+    listing = "\n".join(f"{c.claim_id} [{c.kind}] cites {c.evidence_ids}: {c.text}" for c in claims)
+    data = llm.complete_json(CRITIC_SYSTEM, f"Claims:\n{listing}\n\nPassages:\n{passages}", usage,
+                             schema=LLMCritique.model_json_schema())
+    return {r.claim_id.strip(): r for r in LLMCritique.model_validate(data).results}
+
+
+def conflict_checks(analysis: Analysis, checks: list[ClaimCheck]) -> list[ClaimCheck]:
+    """A claim that states a figure the sources disagree on cannot be verified."""
+    conflicts = [i for i in analysis.issues if i.kind == "conflict"]
+    if not conflicts:
+        return checks
+    by_id = {c.claim_id: c for c in analysis.claims}
+    out = []
+    for ch in checks:
+        c = by_id[ch.claim_id]
+        for i in conflicts:
+            if (ch.supported and set(i.evidence_ids) & set(c.evidence_ids) and i.financial_year
+                    and i.financial_year in c.text and (i.metric or "").split(" (")[0].lower() in c.text.lower()):
+                ch = ch.model_copy(update={"supported": False, "method": "conflict",
+                                           "reason": f"sources disagree on {i.metric} {i.financial_year}"})
+        out.append(ch)
+    return out
 
 
 def verify(analysis: Analysis, evidence: list[Evidence], task_ids: list[str], attempt: int,
-           llm: LLMProvider | None = None, usage: Usage | None = None) -> Verification:
-    checks = deterministic_checks(analysis, evidence)
+           llm: LLMProvider | None = None, usage: Usage | None = None, critique_scope: str = "llm_claims"
+           ) -> Verification:
+    """Deterministic checks always run. In LLM mode an LLM critique may additionally
+    DOWNGRADE claims that passed (never upgrade one that failed). critique_scope:
+    "llm_claims" (default — rule claims are already checked arithmetically/verbatim) or "all"."""
+    checks = conflict_checks(analysis, deterministic_checks(analysis, evidence))
+    critique = None
     if llm is not None:
-        judged = llm_judge(llm, usage, analysis, evidence)
-        merged = []
-        for ch in checks:
-            j = judged.get(ch.claim_id)
-            if ch.supported and j is not None and not j.get("supported", True):
-                ch = ch.model_copy(update={"supported": False, "method": "llm_judge",
-                                           "reason": f"LLM judge: {j.get('reason', 'not supported')}"})
-            merged.append(ch)
-        checks = merged
+        passed = {c.claim_id for c in checks if c.supported}
+        targets = [c for c in analysis.claims if c.claim_id in passed
+                   and (critique_scope == "all" or c.origin == "llm")]
+        if not targets:
+            critique = {"status": "skipped", "checked": 0, "downgraded": 0,
+                        "note": "no LLM-written claims passed the deterministic checks"}
+        else:
+            try:
+                judged = llm_critique(llm, usage, targets, evidence)
+                merged, down = [], 0
+                for ch in checks:
+                    j = judged.get(ch.claim_id)
+                    if j is not None:
+                        ch = ch.model_copy(update={"llm_verdict": j.verdict, "llm_reason": j.reason.strip() or None})
+                        if ch.supported and j.verdict != "supported":
+                            down += 1
+                            ch = ch.model_copy(update={"supported": False, "method": "llm_critique",
+                                                       "reason": f"LLM critique ({j.verdict}): {j.reason.strip()}"})
+                    merged.append(ch)
+                checks = merged
+                critique = {"status": "ok", "checked": len(targets), "answered": len(judged),
+                            "downgraded": down, "note": ""}
+            except (LLMError, ValidationError) as exc:
+                critique = {"status": "failed", "checked": 0, "downgraded": 0,
+                            "note": f"{type(exc).__name__}: {str(exc).splitlines()[0][:160]} — deterministic checks only"}
 
     flagged_ids = {c.claim_id for c in checks if not c.supported}
     claim_task = {c.claim_id: c.task_id for c in analysis.claims}
@@ -127,5 +178,5 @@ def verify(analysis: Analysis, evidence: list[Evidence], task_ids: list[str], at
     return Verification(
         verdict="FAIL" if flagged_ids or retry else "PASS",
         checked=len(checks), supported=len(checks) - len(flagged_ids), flagged=len(flagged_ids),
-        checks=checks, retry_task_ids=sorted(retry), attempt=attempt,
+        checks=checks, retry_task_ids=sorted(retry), attempt=attempt, llm_critique=critique,
     )

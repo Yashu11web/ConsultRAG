@@ -51,7 +51,7 @@ export default function HistoryPage() {
                     {r.error && <div className="text-xs text-destructive">{r.error}</div>}</TD>
                   <TD><Badge variant={r.status === "completed" ? "success" : r.status === "failed" ? "destructive" : "default"}>{r.status}</Badge></TD>
                   <TD>{r.verdict ? <Badge variant={r.verdict === "PASS" ? "success" : "warning"}>{r.verdict} {r.supported}/{r.checked}</Badge> : "—"}</TD>
-                  <TD className="text-xs">{r.mode === "llm" ? "LLM" : "Extractive"}</TD>
+                  <TD className="text-xs">{r.mode === "llm" ? "Local LLM" : "Deterministic"}</TD>
                   <TD className="text-right tabular-nums">{fmtMs(r.latency_ms)}</TD>
                   <TD className="text-right tabular-nums">{r.tokens ?? 0}</TD>
                   <TD className="whitespace-nowrap text-xs text-muted-foreground">{fmtDate(r.created_at)}</TD>

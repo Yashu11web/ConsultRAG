@@ -2,7 +2,7 @@
 import { useEffect, useState } from "react";
 import { Activity } from "lucide-react";
 import { api } from "@/lib/api";
-import type { HistoryRow } from "@/lib/types";
+import { modeLabel, type HistoryRow, type ResearchTrace } from "@/lib/types";
 import { useRun } from "@/lib/use-run";
 import { cn, fmtDate, fmtMs } from "@/lib/utils";
 import { AgentPipeline, EventLog } from "@/components/agent-timeline";
@@ -18,13 +18,22 @@ function RunTrace({ runId }: { runId: string }) {
     task_id: string; company: string | null; topic: string; query: string;
   }[];
   const verifierEvents = events.filter((e) => e.agent === "verifier" && e.status !== "running");
+  const planData = events.find((e) => e.agent === "planner" && e.status === "completed")?.data ?? {};
+  const skipped = (planData.skipped_tasks ?? []) as { company: string | null; topic: string; reason: string }[];
+  const fyears = (planData.financial_years ?? []) as string[];
+  const ryears = (planData.report_years ?? []) as string[];
+  const batches = events.filter((e) => e.agent === "dispatcher");
+  const plannerWho = { llm: "LLM planner", rule: "Rule-based planner", rule_fallback: "Rule-based planner (LLM output unusable)" }[
+    String(planData.planner_source ?? "rule") as "llm" | "rule" | "rule_fallback"];
+  const analystDone = events.find((e) => e.agent === "analyst" && e.status === "completed");
+  const reporterDone = events.find((e) => e.agent === "reporter" && e.status === "completed");
   return (
     <div className="space-y-4">
       <Card>
         <CardHeader>
           <CardTitle className="leading-snug">{run.query}</CardTitle>
           <CardDescription>
-            {run.mode === "llm" ? "LLM mode" : "Extractive demo mode"} · {run.config.retrieval} · top-{run.config.top_k}
+            {modeLabel(run.mode, run.config.llm?.model)} · {run.config.retrieval} · top-{run.config.top_k}
             {run.latency_ms != null && ` · ${fmtMs(run.latency_ms)}`}
           </CardDescription>
         </CardHeader>
@@ -32,8 +41,21 @@ function RunTrace({ runId }: { runId: string }) {
       </Card>
       <div className="grid gap-4 lg:grid-cols-2">
         <Card>
-          <CardHeader><CardTitle>Planner decomposition</CardTitle><CardDescription>Tasks dispatched in parallel</CardDescription></CardHeader>
-          <CardContent>
+          <CardHeader>
+            <CardTitle>Planner decomposition</CardTitle>
+            <div className="flex flex-wrap items-center gap-1.5 pt-1 text-xs">
+              <Badge variant={planData.planner_source === "llm" ? "success" : planData.planner_source === "rule_fallback" ? "warning" : "secondary"}>{plannerWho}</Badge>
+              {planData.query_type ? <Badge variant="outline">{String(planData.query_type)} question</Badge> : null}
+            </div>
+            {planData.objective ? <p className="text-xs text-muted-foreground">Objective: {String(planData.objective)}</p> : null}
+            {planData.planner_note ? <p className="text-xs text-warning">{String(planData.planner_note)}</p> : null}
+            <CardDescription>
+              {batches.length ? `Dispatched in ${batches.length} batch(es) of parallel researchers` : "Tasks dispatched in parallel"}
+              {fyears.length > 0 && ` · figure years ${fyears.join(", ")} (${String(planData.year_source)})`}
+              {ryears.length > 0 && ` · reports ${ryears.join(", ")}`}
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-3">
             {tasks.length ? (
               <ul className="space-y-2 text-sm">
                 {tasks.map((t) => {
@@ -48,15 +70,42 @@ function RunTrace({ runId }: { runId: string }) {
                       </div>
                       <div className="mt-1 font-mono text-[11px] text-muted-foreground">{t.query}</div>
                       {done.map((d) => <div key={d.id} className="mt-1 text-xs">{d.message}</div>)}
+                      {events.filter((e) => e.agent === `researcher:${t.task_id}` && e.status === "info" && e.data?.llm_trace).map((e) => {
+                        const tr = e.data!.llm_trace as ResearchTrace;
+                        return (
+                          <div key={e.id} className="mt-1.5 rounded bg-muted/60 p-1.5 text-[11px]">
+                            <div className="font-medium">LLM review round {tr.round}: {tr.error ? "failed — baseline kept" : tr.assessment}</div>
+                            {tr.checklist?.length ? (
+                              <div className="mt-0.5 flex flex-wrap gap-1">
+                                {tr.checklist.map((c, i) => <Badge key={i} variant={c.found ? "success" : "warning"}>{c.found ? "✓" : "✗"} {c.item}</Badge>)}
+                              </div>
+                            ) : null}
+                            {tr.actions.map((a, i) => (
+                              <div key={i} className="mt-0.5 font-mono">
+                                <span className="text-muted-foreground">LLM requested →</span> {a.call}{" "}
+                                <span className={a.status === "executed" ? "text-success" : "text-destructive"}>
+                                  Python {a.status}{a.status === "executed" ? ` (+${a.new_passages} passages)` : `: ${a.error}`}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        );
+                      })}
                     </li>
                   );
                 })}
               </ul>
             ) : <p className="text-sm text-muted-foreground">Planning…</p>}
+            {skipped.length > 0 && (
+              <div className="rounded-md border border-warning/40 bg-warning/5 p-2 text-xs">
+                <div className="mb-1 font-medium text-warning">Not researched ({skipped.length})</div>
+                {skipped.map((s, i) => <div key={i}>{s.company ?? "All companies"} — {s.topic}: <span className="text-muted-foreground">{s.reason}</span></div>)}
+              </div>
+            )}
           </CardContent>
         </Card>
         <Card>
-          <CardHeader><CardTitle>Verifier decisions</CardTitle><CardDescription>Claims checked against cited evidence</CardDescription></CardHeader>
+          <CardHeader><CardTitle>Analyst, verifier and reporter</CardTitle><CardDescription>What each stage did — and whether the LLM or rules did it</CardDescription></CardHeader>
           <CardContent className="space-y-3">
             {verifierEvents.length ? verifierEvents.map((e) => {
               const flagged = ((e.data?.flagged ?? []) as { claim_id: string; reason: string; method: string }[]);
@@ -66,7 +115,10 @@ function RunTrace({ runId }: { runId: string }) {
                   {flagged.map((f) => <div key={f.claim_id} className="mt-1 text-xs text-muted-foreground"><Badge variant="warning" className="mr-1">{f.claim_id}</Badge>{f.method}: {f.reason}</div>)}
                 </div>
               );
-            }) : <p className="text-sm text-muted-foreground">Not reached yet.</p>}
+            }) : <p className="text-sm text-muted-foreground">Verifier not reached yet.</p>}
+            {analystDone && <div className="rounded-md border p-2 text-sm"><div className="font-medium">{analystDone.message}</div>
+              {analystDone.data?.note ? <div className="mt-1 text-xs text-muted-foreground">{String(analystDone.data.note)}</div> : null}</div>}
+            {reporterDone && <div className="rounded-md border p-2 text-sm font-medium">{reporterDone.message}</div>}
           </CardContent>
         </Card>
       </div>

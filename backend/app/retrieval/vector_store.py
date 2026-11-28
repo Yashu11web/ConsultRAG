@@ -52,23 +52,29 @@ def upsert(chunks: list[dict], vectors) -> None:
     client().upsert(get_settings().qdrant_collection, points=pts, wait=True)
 
 
-def _filter(document_ids: list[str] | None, companies: list[str] | None, years: list[str] | None):
+def _filter(document_ids: list[str] | None, companies: list[str] | None, report_years: list[str] | None,
+            fiscal_years: list[str] | None = None):
+    """report_years: document-level reporting year (payload `financial_year`).
+    fiscal_years: chunk must MENTION at least one of these years (payload `fiscal_years`, a list)."""
     must = []
     if document_ids:
         must.append(models.FieldCondition(key="document_id", match=models.MatchAny(any=document_ids)))
     if companies:
         must.append(models.FieldCondition(key="company", match=models.MatchAny(any=companies)))
-    if years:
-        must.append(models.FieldCondition(key="financial_year", match=models.MatchAny(any=years)))
+    if report_years:
+        must.append(models.FieldCondition(key="financial_year", match=models.MatchAny(any=report_years)))
+    if fiscal_years:
+        must.append(models.FieldCondition(key="fiscal_years", match=models.MatchAny(any=fiscal_years)))
     return models.Filter(must=must) if must else None
 
 
-def search(vector, limit: int, document_ids=None, companies=None, years=None) -> list[tuple[dict, float]]:
+def search(vector, limit: int, document_ids=None, companies=None, report_years=None,
+           fiscal_years=None) -> list[tuple[dict, float]]:
     res = client().query_points(
         get_settings().qdrant_collection,
         query=vector.tolist(),
         limit=limit,
-        query_filter=_filter(document_ids, companies, years),
+        query_filter=_filter(document_ids, companies, report_years, fiscal_years),
         with_payload=True,
     )
     return [(p.payload, float(p.score)) for p in res.points]
@@ -93,3 +99,8 @@ def set_document_payload(document_id: str, payload: dict) -> None:
         points=models.FilterSelector(filter=_filter([document_id], None, None)),
         wait=True,
     )
+
+
+def set_chunk_payload(chunk_id: str, payload: dict) -> None:
+    client().set_payload(get_settings().qdrant_collection, payload=payload,
+                         points=[_point_id(chunk_id)], wait=True)

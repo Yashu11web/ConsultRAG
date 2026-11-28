@@ -56,7 +56,7 @@ function EditableRow({ d, onChange, onView }: { d: DocumentRow; onChange: () => 
           : d.company ?? <span className="text-muted-foreground">—</span>}
       </TD>
       <TD>
-        {edit ? <Input value={year} onChange={(e) => setYear(e.target.value)} className="h-8 w-20" aria-label="Financial year" />
+        {edit ? <Input value={year} onChange={(e) => setYear(e.target.value)} className="h-8 w-20" aria-label="Report year" />
           : d.financial_year ?? <span className="text-muted-foreground">—</span>}
       </TD>
       <TD className="tabular-nums">{d.pages}</TD>
@@ -135,12 +135,12 @@ export default function DocumentsPage() {
       <Card className="mb-6">
         <CardHeader>
           <CardTitle>Upload PDFs</CardTitle>
-          <CardDescription>Company and year are detected from the first page when left blank; you can edit them afterwards.</CardDescription>
+          <CardDescription>Company and report year are detected from the first page when left blank; you can edit them afterwards. Years mentioned inside each passage are indexed separately for figure-year filtering.</CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
           <div className="grid gap-3 sm:grid-cols-2">
             <div className="space-y-1"><Label htmlFor="co">Company (optional)</Label><Input id="co" value={company} onChange={(e) => setCompany(e.target.value)} placeholder="e.g. Northwind Retail Group" /></div>
-            <div className="space-y-1"><Label htmlFor="fy">Financial year (optional)</Label><Input id="fy" value={year} onChange={(e) => setYear(e.target.value)} placeholder="e.g. 2025" /></div>
+            <div className="space-y-1"><Label htmlFor="fy">Report year (optional)</Label><Input id="fy" value={year} onChange={(e) => setYear(e.target.value)} placeholder="e.g. FY2025, 2025 or 2024-25" /></div>
           </div>
           <div
             onDragOver={(e) => { e.preventDefault(); setDrag(true); }}
@@ -169,7 +169,7 @@ export default function DocumentsPage() {
       {docs && docs.length > 0 && (
         <Card>
           <Table>
-            <THead><TR><TH>Document</TH><TH>Company</TH><TH>Year</TH><TH>Pages</TH><TH>Chunks</TH><TH>Status</TH><TH>Size · uploaded</TH><TH /></TR></THead>
+            <THead><TR><TH>Document</TH><TH>Company</TH><TH title="The year the document reports on — not the years of every figure inside it">Report year</TH><TH>Pages</TH><TH>Chunks</TH><TH>Status</TH><TH>Size · uploaded</TH><TH /></TR></THead>
             <TBody>{docs.map((d) => <EditableRow key={`${d.id}-${d.company}-${d.financial_year}`} d={d} onChange={load} onView={openView} />)}</TBody>
           </Table>
         </Card>

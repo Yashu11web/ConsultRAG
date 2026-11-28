@@ -39,7 +39,7 @@ export default function Overview() {
           </div>
           <div className="grid gap-4 sm:grid-cols-2">
             <Stat label="Average run latency" value={fmtMs(s.avg_latency_ms)} icon={Clock} />
-            <Stat label="LLM tokens used" value={s.tokens.toLocaleString()} hint={s.mode === "extractive" ? "0 in extractive demo mode" : "as reported by the provider"} icon={Coins} />
+            <Stat label="LLM tokens used" value={s.tokens.toLocaleString()} hint="0 for deterministic runs; local Ollama tokens cost nothing per call" icon={Coins} />
           </div>
 
           {s.documents === 0 ? (

@@ -1,0 +1,5 @@
+# ADR-0002 — JSON-Schema-constrained output for every agent call
+**Context.** Agents need machine-readable output. With qwen3:4b, Ollama's generic `"format": "json"` at temperature 0–0.2 looped on whitespace until the server aborted ("token repeat limit reached", ~23 s). With no constraint, the model wrote reasoning prose before the JSON, even with `think: false`.
+**Decision.** Every agent defines a small Pydantic contract (`LLMPlan`, `ResearchStep`, `LLMAnalysis`, `LLMCritique`, `LLMReport`) and passes `Model.model_json_schema()` to `complete_json(..., schema=)`. Ollama constrains decoding to it; Python parses and re-validates it. The same prompt answered in about 2 s under a schema. `$defs`/`$ref` (nested models) work.
+**Alternatives.** Generic JSON mode (unreliable, as above); free text with regex extraction (fragile); native function calling (see ADR-0004).
+**Consequences.** Schemas carry only generous sanity bounds. A tight bound (e.g. max 8 topics) would invalidate whole plans and quietly re-create a task cap; the real limit is `MAX_RESEARCH_TASKS`, with skipped tasks reported.

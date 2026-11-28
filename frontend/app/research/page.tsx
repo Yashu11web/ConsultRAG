@@ -1,9 +1,9 @@
 "use client";
 import { Suspense, useEffect, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
-import { Play, Sparkles } from "lucide-react";
+import { Bot, Cog, Play, Sparkles } from "lucide-react";
 import { api } from "@/lib/api";
-import type { DocumentRow } from "@/lib/types";
+import type { DocumentRow, LibraryYears, LLMStatus } from "@/lib/types";
 import { RunView } from "@/components/run-view";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -25,13 +25,23 @@ function Studio() {
   const [query, setQuery] = useState("");
   const [selectedDocs, setSelectedDocs] = useState<string[]>([]);
   const [companies, setCompanies] = useState<string[]>([]);
+  const [years, setYears] = useState<LibraryYears>({ report_years: [], fiscal_years: [] });
+  const [fiscalYears, setFiscalYears] = useState<string[]>([]);
+  const [reportYears, setReportYears] = useState<string[]>([]);
   const [retrieval, setRetrieval] = useState("hybrid_rerank");
+  const [llm, setLlm] = useState<LLMStatus | null>(null);
+  const [mode, setMode] = useState<"deterministic" | "llm" | null>(null);
   const [topK, setTopK] = useState(6);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
   useEffect(() => {
     api.documents().then((d) => setDocs(d.filter((x) => x.status === "indexed"))).catch((e) => setErr(e.message));
+    api.libraryYears().then(setYears).catch(() => undefined);
+    api.llmStatus().then((s) => {
+      setLlm(s);
+      setMode(s.llm_configured && s.llm_available ? "llm" : "deterministic");
+    }).catch(() => setMode("deterministic"));
   }, []);
   const allCompanies = [...new Set(docs.map((d) => d.company).filter(Boolean))] as string[];
 
@@ -48,7 +58,10 @@ function Studio() {
         query: query.trim(),
         document_ids: selectedDocs.length ? selectedDocs : undefined,
         companies: companies.length ? companies : undefined,
+        financial_years: fiscalYears.length ? fiscalYears : undefined,
+        report_years: reportYears.length ? reportYears : undefined,
         retrieval,
+        mode: mode ?? undefined,
         top_k: topK,
       });
       router.push(`/research?run=${run_id}`);
@@ -73,6 +86,31 @@ function Studio() {
                 </button>
               ))}
             </div>
+            <div className="grid gap-2 sm:grid-cols-2" role="radiogroup" aria-label="Execution mode">
+              {([
+                { id: "deterministic", icon: Cog, title: "Deterministic mode",
+                  desc: "Rule-based planner, extraction and template report. No model calls; seconds per run." },
+                { id: "llm", icon: Bot, title: `Local LLM mode${llm?.model ? ` · ${llm.model}` : ""}`,
+                  desc: "LLM planner, research review, analysis, critique and report — checked by deterministic verification. Minutes per run on a laptop CPU." },
+              ] as const).map((m) => {
+                const unavailable = m.id === "llm" && !(llm?.llm_configured && llm.llm_available);
+                const reason = !llm?.llm_configured ? "No LLM provider configured" : llm?.health?.error ?? "Model unavailable";
+                return (
+                  <button
+                    type="button"
+                    key={m.id}
+                    role="radio"
+                    aria-checked={mode === m.id}
+                    disabled={unavailable}
+                    onClick={() => setMode(m.id)}
+                    className={`rounded-lg border p-3 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-60 ${mode === m.id ? "border-primary bg-primary/10 ring-2 ring-primary/40" : "hover:bg-muted/50"}`}
+                  >
+                    <div className="flex items-center gap-2 text-sm font-medium"><m.icon className="size-4" /> {m.title}</div>
+                    <p className="mt-1 text-xs text-muted-foreground">{unavailable ? reason : m.desc}</p>
+                  </button>
+                );
+              })}
+            </div>
             <details className="rounded-md border p-3 text-sm">
               <summary className="cursor-pointer text-sm font-medium">Filters & retrieval settings</summary>
               <div className="mt-3 grid gap-4 md:grid-cols-2">
@@ -88,6 +126,48 @@ function Studio() {
                 <div className="space-y-1">
                   <Label>Passages per research task (top-K)</Label>
                   <Input type="number" min={1} max={30} value={topK} onChange={(e) => setTopK(Number(e.target.value) || 6)} />
+                </div>
+                <div className="space-y-1">
+                  <Label>Financial years of figures</Label>
+                  {years.fiscal_years.length ? (
+                    <div className="flex flex-wrap gap-1.5" role="group" aria-label="Financial years of figures">
+                      {years.fiscal_years.map((y) => (
+                        <button
+                          type="button"
+                          key={y}
+                          aria-pressed={fiscalYears.includes(y)}
+                          onClick={() => toggle(fiscalYears, setFiscalYears, y)}
+                          className={`rounded-full border px-2.5 py-0.5 text-xs ${fiscalYears.includes(y) ? "border-primary bg-primary/10 text-primary" : "text-muted-foreground hover:bg-muted"}`}
+                        >
+                          {y}
+                        </button>
+                      ))}
+                    </div>
+                  ) : <p className="text-xs text-muted-foreground">No years found in the library yet.</p>}
+                  <p className="text-[11px] text-muted-foreground">
+                    Figures are analysed only for these years. Overrides years written in the question; none selected = years from the question, else all.
+                  </p>
+                </div>
+                <div className="space-y-1">
+                  <Label>Report year of documents</Label>
+                  {years.report_years.length ? (
+                    <div className="flex flex-wrap gap-1.5" role="group" aria-label="Report year of documents">
+                      {years.report_years.map((y) => (
+                        <button
+                          type="button"
+                          key={y}
+                          aria-pressed={reportYears.includes(y)}
+                          onClick={() => toggle(reportYears, setReportYears, y)}
+                          className={`rounded-full border px-2.5 py-0.5 text-xs ${reportYears.includes(y) ? "border-primary bg-primary/10 text-primary" : "text-muted-foreground hover:bg-muted"}`}
+                        >
+                          {y} report
+                        </button>
+                      ))}
+                    </div>
+                  ) : <p className="text-xs text-muted-foreground">No report years tagged.</p>}
+                  <p className="text-[11px] text-muted-foreground">
+                    Limits which documents are searched. An FY2025 report also contains FY2023–FY2024 comparatives, so this is not a figure-year filter.
+                  </p>
                 </div>
                 {allCompanies.length > 0 && (
                   <div className="space-y-1">

@@ -1,5 +1,5 @@
 // All calls go to /api/* on the Next server, which proxies to FastAPI (see next.config.mjs).
-import type { DocumentRow, EvalResult, HistoryRow, Run, SettingsView, Stats } from "./types";
+import type { DocumentRow, EvalResult, HistoryRow, LibraryYears, LLMStatus, Run, SettingsView, Stats } from "./types";
 
 export class ApiError extends Error {
   constructor(public status: number, message: string) {
@@ -36,6 +36,7 @@ const json = (body: unknown, method = "POST"): RequestInit => ({
 
 export const api = {
   settings: () => req<SettingsView>("/settings"),
+  llmStatus: () => req<LLMStatus>("/llm/status"),
   stats: () => req<Stats>("/stats"),
   documents: () => req<DocumentRow[]>("/documents"),
   document: (id: string) => req<DocumentRow>(`/documents/${id}`),
@@ -53,14 +54,19 @@ export const api = {
     query: string;
     document_ids?: string[];
     companies?: string[];
+    financial_years?: string[];
+    report_years?: string[];
+    mode?: "deterministic" | "llm";
     top_k?: number;
     retrieval?: string;
   }) => req<{ run_id: string }>("/research", json(body)),
+  libraryYears: () => req<LibraryYears>("/library/years"),
   run: (id: string) => req<Run>(`/research/${id}`),
   history: () => req<HistoryRow[]>("/history"),
   deleteRun: (id: string) => req<void>(`/history/${id}`, { method: "DELETE" }),
   evalResults: () => req<EvalResult[]>("/evaluation/results"),
-  runEval: (body: { top_k: number; include_pipeline: boolean }) => req<EvalResult>("/evaluation/run", json(body)),
+  runEval: (body: { top_k: number; include_pipeline: boolean; modes?: ("deterministic" | "llm")[]; question_ids?: string[] }) =>
+    req<EvalResult>("/evaluation/run", json(body)),
 };
 
 export const fileUrl = (docId: string, page?: number) =>

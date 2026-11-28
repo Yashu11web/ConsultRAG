@@ -1,9 +1,9 @@
 "use client";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Clock, Coins, Download, FileSearch } from "lucide-react";
 import { exportUrl } from "@/lib/api";
 import { useRun } from "@/lib/use-run";
-import type { Evidence } from "@/lib/types";
+import { modeLabel, type Evidence, type Execution, type StageSource } from "@/lib/types";
 import { fmtMs } from "@/lib/utils";
 import { AgentPipeline, EventLog } from "@/components/agent-timeline";
 import { EvidenceList, EvidenceViewer } from "@/components/evidence-panel";
@@ -12,6 +12,42 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { ErrorBox, Skeleton, Spinner } from "@/components/ui/misc";
+
+const STAGE_STYLE: Record<StageSource, { label: string; variant: "success" | "secondary" | "warning" | "default" }> = {
+  llm: { label: "LLM", variant: "success" },
+  "rule+llm": { label: "rules + LLM critique", variant: "success" },
+  rule: { label: "rule-based", variant: "secondary" },
+  rule_fallback: { label: "LLM failed → rule-based", variant: "warning" },
+  partial: { label: "LLM on some tasks", variant: "warning" },
+};
+
+/** Which stages actually used the LLM in this run (recorded by the backend, never assumed). */
+export function ExecutionSummary({ ex }: { ex: Execution }) {
+  return (
+    <div className="flex flex-wrap items-center gap-1.5 text-xs">
+      <span className="text-muted-foreground">Stages:</span>
+      {(["planner", "researcher", "analyst", "verifier", "reporter"] as const).map((k) => {
+        const st = STAGE_STYLE[ex.stages[k]] ?? STAGE_STYLE.rule;
+        return (
+          <Badge key={k} variant={st.variant} title={k === "researcher" ? `LLM review on ${ex.research_tasks_with_llm} tasks` : undefined}>
+            <span className="capitalize">{k}</span>: {st.label}
+          </Badge>
+        );
+      })}
+      {ex.llm_unavailable_reason && <span className="text-destructive">LLM became unreachable mid-run</span>}
+    </div>
+  );
+}
+
+function Elapsed({ since }: { since: string }) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const t = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, []);
+  const s = Math.max(0, Math.round((now - new Date(since).getTime()) / 1000));
+  return <>{Math.floor(s / 60)}m {String(s % 60).padStart(2, "0")}s</>;
+}
 
 export function RunView({ runId }: { runId: string }) {
   const { run, events, error } = useRun(runId);
@@ -39,7 +75,10 @@ export function RunView({ runId }: { runId: string }) {
               <CardTitle className="mt-1 text-base leading-snug">{run.query}</CardTitle>
             </div>
             <div className="flex flex-wrap items-center gap-2">
-              {run.status === "running" && <Badge><Spinner className="size-3" /> Running</Badge>}
+              <Badge variant={run.mode === "llm" ? "success" : "warning"} title="Execution mode recorded when this run started">
+                {modeLabel(run.mode, run.config.llm?.model)}
+              </Badge>
+              {run.status === "running" && <Badge><Spinner className="size-3" /> Running · <Elapsed since={run.created_at} /></Badge>}
               {run.status === "failed" && <Badge variant="destructive">Failed</Badge>}
               {run.status === "completed" && report && (
                 <>
@@ -57,6 +96,12 @@ export function RunView({ runId }: { runId: string }) {
         </CardHeader>
         <CardContent>
           <AgentPipeline events={events} status={run.status} />
+          {report?.execution && <div className="mt-3"><ExecutionSummary ex={report.execution} /></div>}
+          {run.status === "running" && run.mode === "llm" && (
+            <p className="mt-3 text-xs text-muted-foreground">
+              Local LLM runs take several minutes on a laptop CPU (one model call at a time). Progress below is live.
+            </p>
+          )}
         </CardContent>
       </Card>
 

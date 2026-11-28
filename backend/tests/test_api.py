@@ -19,7 +19,7 @@ def test_settings_never_expose_keys(client, monkeypatch):
     monkeypatch.setattr(get_settings(), "llm_api_key", "sk-secret-123")
     body = client.get("/api/settings").text
     assert "sk-secret-123" not in body
-    assert client.get("/api/settings").json()["mode"] == "extractive"
+    assert client.get("/api/settings").json()["mode"] == "deterministic"
 
 
 def test_upload_validation(client):
