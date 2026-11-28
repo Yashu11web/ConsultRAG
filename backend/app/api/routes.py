@@ -17,6 +17,7 @@ from app.models.schemas import DocumentMetaUpdate, ResearchRequest
 from app.retrieval import vector_store
 from app.agents.reporter import to_markdown, to_pdf
 from app.services import research
+from app.services.llm import llm_status
 
 router = APIRouter(prefix="/api")
 
@@ -25,6 +26,12 @@ router = APIRouter(prefix="/api")
 @router.get("/health")
 def health():
     return {"status": "ok", "mode": research.current_mode()}
+
+
+@router.get("/llm/status")
+def llm_status_view():
+    """Configured provider/model and live health (Ollama). Never includes the API key."""
+    return llm_status()
 
 
 @router.get("/settings")
