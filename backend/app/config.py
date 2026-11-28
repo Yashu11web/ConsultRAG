@@ -66,6 +66,7 @@ class Settings(BaseSettings):
     max_verification_retries: int = 1
     analyst_evidence_per_task: int = 5     # LLM analyst prompt: passages per task
     analyst_evidence_chars: int = 700      # ... and characters per passage (bounded local context)
+    verifier_llm_scope: str = "llm_claims"  # LLM critique on: "llm_claims" (default) | "all" claims
     researcher_llm_rounds: int = 1         # LLM mode: evidence-review rounds per task (0 = baseline retrieval only)
     researcher_extra_passages: int = 4     # max passages LLM-requested tools may add beyond top-k
     verifier_support_threshold: float = 0.35

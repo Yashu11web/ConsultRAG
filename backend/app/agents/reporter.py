@@ -9,8 +9,10 @@ from __future__ import annotations
 import io
 from collections import defaultdict
 
-from app.models.schemas import Analysis, DataIssue, Evidence, ResearchPlan, Verification
-from app.services.llm import LLMProvider, Usage
+from pydantic import ValidationError
+
+from app.models.schemas import Analysis, DataIssue, Evidence, LLMReport, ResearchPlan, Verification
+from app.services.llm import LLMError, LLMProvider, Usage
 
 KIND_LABEL = {"fact": "Reported fact", "computed": "Calculated", "interpretation": "Analyst interpretation"}
 
@@ -54,6 +56,115 @@ def year_scope(plan: ResearchPlan) -> dict:
             "note": " ".join(notes)}
 
 
+# ------------------------------------------------------------------ narrative sections
+SECTION_TITLES = {"executive_summary": "Executive summary", "company_comparison": "Company-wise comparison",
+                  "revenue_profitability": "Revenue and profitability", "risk_analysis": "Risk analysis",
+                  "growth_strategies": "Growth strategies", "key_insights": "Key insights",
+                  "recommendations": "Recommendations"}
+
+REPORTER_SYSTEM = """You are the report-writing agent of a consulting research system. Write the report
+sections from the VERIFIED CLAIMS ONLY.
+Rules:
+- Every section cites the claim ids (e.g. "C3") it is based on, in claim_ids.
+- Use only numbers that appear in the claims you cite; never compute or estimate new numbers.
+- Recommendations must follow from cited claims; do not invent facts, companies or figures.
+- If no claims cover a section, omit it (null or empty list).
+- Plain professional English, at most 4 sentences per section."""
+
+
+def _section(text: str, claim_ids: list[str], claims_by_id: dict, source: str, **extra) -> dict:
+    ev = sorted({e for i in claim_ids for e in claims_by_id[i].evidence_ids}) if claims_by_id else []
+    return {"text": text, "claim_ids": claim_ids, "evidence_ids": ev, "source": source, **extra}
+
+
+def template_narrative(ok_claims: list, companies: list[str], recommendations: list[dict], summary: str) -> dict:
+    """Deterministic report sections assembled from verified claims (Mode A)."""
+    by_id = {c.claim_id: c for c in ok_claims}
+
+    def join(cs, n=4):
+        cs = cs[:n]
+        return (" ".join(c.text.rstrip(".") + "." for c in cs), [c.claim_id for c in cs]) if cs else None
+
+    sec: dict = {"executive_summary": _section(summary, [], {}, "template")}
+    comp = []
+    for co in companies:
+        j = join([c for c in ok_claims if c.company == co and c.topic == "financial performance"], 4)
+        if j:
+            comp.append(_section(j[0], j[1], by_id, "template", company=co))
+    sec["company_comparison"] = comp
+    for key, pick in (("revenue_profitability", lambda c: c.topic == "financial performance" and c.kind != "fact"),
+                      ("risk_analysis", lambda c: c.topic == "risks"),
+                      ("growth_strategies", lambda c: c.topic == "strategy")):
+        j = join([c for c in ok_claims if pick(c)])
+        sec[key] = _section(j[0], j[1], by_id, "template") if j else None
+    sec["key_insights"] = [_section(c.text, [c.claim_id], by_id, "template")
+                           for c in ok_claims if c.kind == "interpretation"][:5]
+    sec["recommendations"] = [_section(r["text"], r.get("based_on", []), by_id, "template")
+                              for r in recommendations if all(i in by_id for i in r.get("based_on", []))]
+    return sec
+
+
+def repair_citations(text: str, claim_ids: list[str], by_id: dict) -> tuple[list[str], str | None]:
+    """Check an LLM-written section against the verified claims.
+    * it must cite at least one claim, and only verified ones;
+    * every number must occur in a verified claim. A number found in a verified claim the
+      section did not cite is accepted and that claim is ADDED to its citations (so citations
+      stay complete); a number found in no verified claim rejects the section.
+    Returns (claim_ids, None) when acceptable, else (claim_ids, reason)."""
+    from app.agents.common import numbers_in
+    ids = [i.strip() for i in claim_ids]
+    bad = [i for i in ids if i not in by_id]
+    if bad:
+        return ids, f"cites unverified/unknown claims {bad}"
+    if not ids:
+        return ids, "cites no verified claim"
+    nums = {cid: numbers_in(c.text) for cid, c in by_id.items()}
+    out, invented = list(ids), []
+    for n in numbers_in(text):
+        if any(abs(n - a) <= 0.051 for i in out for a in nums[i]):
+            continue
+        source = next((cid for cid, ns in nums.items() if any(abs(n - a) <= 0.051 for a in ns)), None)
+        (out.append(source) if source else invented.append(n))
+    if invented:
+        return out, f"contains numbers found in no verified claim: {invented[:4]}"
+    return out, None
+
+
+def guard_section(text: str, claim_ids: list[str], by_id: dict) -> str | None:
+    return repair_citations(text, claim_ids, by_id)[1]
+
+
+def llm_narrative(llm: LLMProvider, usage: Usage | None, query: str, ok_claims: list, issues_txt: str,
+                  template: dict) -> tuple[dict, list[dict]]:
+    by_id = {c.claim_id: c for c in ok_claims}
+    listing = "\n".join(f"{c.claim_id} [{c.kind}{', ' + c.company if c.company else ''}; {c.topic}]: {c.text}"
+                        for c in ok_claims[:45])
+    user = f"Research question:\n{query}\n\nVerified claims:\n{listing}\n\n" + \
+           (f"Known gaps and data issues:\n{issues_txt}\n" if issues_txt else "")
+    raw = LLMReport.model_validate(llm.complete_json(REPORTER_SYSTEM, user, usage, schema=LLMReport.model_json_schema()))
+    sections: dict = {}
+    rejected: list[dict] = []
+
+    def accept(key, s, fallback, **extra):
+        if s is None or not s.text.strip():
+            return fallback
+        ids, why = repair_citations(s.text, s.claim_ids, by_id)
+        if why:
+            rejected.append({"section": SECTION_TITLES.get(key, key), "reason": why, "text": s.text[:200]})
+            return fallback
+        return _section(s.text.strip(), ids, by_id, "llm", **extra)
+
+    sections["executive_summary"] = accept("executive_summary", raw.executive_summary, template["executive_summary"])
+    comp = [x for x in (accept("company_comparison", c, None, company=c.company) for c in raw.company_comparison) if x]
+    sections["company_comparison"] = comp or template["company_comparison"]
+    for key in ("revenue_profitability", "risk_analysis", "growth_strategies"):
+        sections[key] = accept(key, getattr(raw, key), template[key])
+    for key in ("key_insights", "recommendations"):
+        items = [x for x in (accept(key, s, None) for s in getattr(raw, key)) if x]
+        sections[key] = items or template[key]
+    return sections, rejected
+
+
 def build_report(query: str, plan: ResearchPlan, analysis: Analysis, verification: Verification,
                  evidence: list[Evidence], mode: str, retrieval: str,
                  llm: LLMProvider | None = None, usage: Usage | None = None) -> dict:
@@ -91,19 +202,7 @@ def build_report(query: str, plan: ResearchPlan, analysis: Analysis, verificatio
 
     recommendations: list[dict] = []
     rec_label = "heuristic"
-    if llm is not None and ok_claims:
-        try:
-            data = llm.complete_json(
-                "You are a strategy consultant. Based ONLY on the verified findings, write 3-5 concise, "
-                "actionable recommendations. Each must reference claim ids it relies on. "
-                'Return JSON: {"recommendations":[{"text":"...","based_on":["C1"]}]}',
-                "Question: " + query + "\nVerified findings:\n" +
-                "\n".join(f"{c.claim_id} [{c.kind}]: {c.text}" for c in ok_claims), usage)
-            recommendations = [r for r in data.get("recommendations", []) if r.get("text")][:5]
-            rec_label = "llm"
-        except Exception:  # recommendations are optional — fall back
-            recommendations = []
-    if not recommendations:
+    if True:                                   # deterministic recommendations (templates over verified claims)
         for r in risks[:2]:
             recommendations.append({"text": f"Monitor and mitigate: {r['text']}", "based_on": [r["claim_id"]]})
         for s in strategy[:2]:
@@ -114,9 +213,10 @@ def build_report(query: str, plan: ResearchPlan, analysis: Analysis, verificatio
                                         "based_on": [c.claim_id]})
 
     limitations = []
-    if mode == "extractive":
-        limitations.append("Demo mode (no LLM configured): findings are extracted verbatim and growth rates are "
-                           "computed arithmetically; recommendations are rule-based templates, not generated advice.")
+    if mode != "llm":
+        limitations.append("Deterministic mode (no LLM): findings are extracted verbatim and growth rates are "
+                           "computed arithmetically; report sections and recommendations are rule-based templates, "
+                           "not generated advice.")
     if bad_claims:
         limitations.append(f"{len(bad_claims)} claim(s) failed verification and are listed under Flagged claims.")
     missing = [t.task_id for t in plan.tasks if t.task_id in verification.retry_task_ids]
@@ -141,12 +241,37 @@ def build_report(query: str, plan: ResearchPlan, analysis: Analysis, verificatio
     scope = year_scope(plan)
     limitations.append(scope["note"])
 
+    # narrative sections: templates always; LLM-written sections in LLM mode (each guarded)
+    template = template_narrative(ok_claims, companies, recommendations, " ".join(summary_lines))
+    narrative = {"source": "template", "sections": template, "rejected": [], "note": ""}
+    if llm is not None and ok_claims:
+        issues_txt = "\n".join(f"- {i.kind}: {i.company or ''} {i.metric or ''} {i.financial_year or ''} {i.detail}"
+                               for i in issues[:12])
+        try:
+            sections, rejected = llm_narrative(llm, usage, query, ok_claims, issues_txt, template)
+            narrative = {"source": "llm", "sections": sections, "rejected": rejected,
+                         "note": f"{len(rejected)} LLM-written section(s) rejected by the citation/number guard"
+                                 if rejected else ""}
+        except (LLMError, ValidationError) as exc:
+            narrative["source"] = "template_fallback"
+            narrative["note"] = f"LLM report writing failed ({type(exc).__name__}: {str(exc).splitlines()[0][:160]})"
+    llm_recs = [r for r in narrative["sections"]["recommendations"] if r["source"] == "llm"]
+    if llm_recs:
+        recommendations = [{"text": r["text"], "based_on": r["claim_ids"]} for r in llm_recs]
+        rec_label = "llm"
+    exec_summary = narrative["sections"]["executive_summary"]["text"]
+    if narrative["rejected"]:
+        limitations.append(narrative["note"] + " and replaced by template text.")
+    if narrative["source"] == "template_fallback":
+        limitations.append(narrative["note"] + "; template sections used.")
+
     used = {i for c in ok_claims for i in c.evidence_ids}
     return {
         "title": f"Research report: {query[:90]}",
         "query": query,
         "mode": mode,
-        "executive_summary": " ".join(summary_lines),
+        "executive_summary": exec_summary,
+        "narrative": narrative,
         "methodology": {
             "retrieval": retrieval,
             "tasks": [t.model_dump() for t in plan.tasks],
@@ -177,11 +302,38 @@ def build_report(query: str, plan: ResearchPlan, analysis: Analysis, verificatio
 
 
 # ------------------------------------------------------------------ exports
+def _narrative_items(r: dict):
+    """(title, [(heading or None, text, evidence_ids, source)]) for the analysis sections."""
+    sec = (r.get("narrative") or {}).get("sections") or {}
+    out = []
+    comp = sec.get("company_comparison") or []
+    if comp:
+        out.append(("Company-wise comparison", [(c.get("company"), c["text"], c["evidence_ids"], c["source"]) for c in comp]))
+    for key in ("revenue_profitability", "risk_analysis", "growth_strategies"):
+        s = sec.get(key)
+        if s:
+            out.append((SECTION_TITLES[key], [(None, s["text"], s["evidence_ids"], s["source"])]))
+    ins = sec.get("key_insights") or []
+    if ins:
+        out.append(("Key insights", [(None, s["text"], s["evidence_ids"], s["source"]) for s in ins]))
+    return out
+
+
 def to_markdown(r: dict) -> str:
     cite = lambda ids: " " + " ".join(f"[{i}]" for i in ids) if ids else ""
     out = [f"# {r['title']}", "", f"*Mode: {r['mode']} · Verification: {r['verification']['verdict']} "
            f"({r['verification']['supported']}/{r['verification']['checked']} claims supported)*", "",
-           "## Executive summary", "", r["executive_summary"], "", "## Methodology", "",
+           "## Executive summary", "", r["executive_summary"] + cite(
+               ((r.get("narrative") or {}).get("sections") or {}).get("executive_summary", {}).get("evidence_ids", [])),
+           ""]
+    src = (r.get("narrative") or {}).get("source", "template")
+    out += [f"*Report sections written by: {'the LLM (each checked against verified claims)' if src == 'llm' else 'deterministic templates'}*", ""]
+    for title, items in _narrative_items(r):
+        out += [f"## {title}", ""]
+        for head, text, ev_ids, _src in items:
+            out.append(f"- **{head}:** {text}{cite(ev_ids)}" if head else f"- {text}{cite(ev_ids)}")
+        out.append("")
+    out += ["## Methodology", "",
            r["methodology"]["description"], ""]
     for t in r["methodology"]["tasks"]:
         out.append(f"- **{t['task_id']}** {t.get('company') or 'All companies'} — {t['topic']}")
@@ -248,8 +400,12 @@ def to_pdf(r: dict) -> bytes:
     story = [P(r["title"], h1),
              P(f"Mode: {r['mode']} · Verification: {v['verdict']} ({v['supported']}/{v['checked']} claims supported)",
                small), Spacer(1, 6),
-             P("Executive summary", h2), P(r["executive_summary"]),
-             P("Methodology", h2), P(r["methodology"]["description"])]
+             P("Executive summary", h2), P(r["executive_summary"])]
+    for title, items in _narrative_items(r):
+        story.append(P(title, h2))
+        for head, text, ev_ids, _src in items:
+            story.append(P(f"• {head + ': ' if head else ''}{text}{cite(ev_ids) if ev_ids else ''}"))
+    story += [P("Methodology", h2), P(r["methodology"]["description"])]
     ys = r["methodology"].get("year_scope")
     if ys:
         story.append(P(f"Year scope: {ys['note']}", small))

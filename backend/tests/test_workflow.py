@@ -42,8 +42,16 @@ class FakeLLM(llm_mod.LLMProvider):
                  "evidence_ids": [fin]}],
                 "metrics": [{"company": "Northwind Retail Group", "metric": "Free cash flow", "financial_year": "FY2025",
                              "value": 96.4, "unit": "USD million", "evidence_id": fin}]}
-        elif system.startswith("You are the verification agent"):
+        elif system.startswith("You are the verification critic"):
             out = {"results": []}            # defer to deterministic checks
+        elif system.startswith("You are the report-writing agent"):
+            out = {"executive_summary": {"text": "Northwind's verified figures show continued growth.",
+                                         "claim_ids": ["C1"]},
+                   "company_comparison": [{"company": "Northwind Retail Group", "text": "Growth continued.",
+                                           "claim_ids": ["C1"]}],
+                   "revenue_profitability": {"text": "Revenue rose.", "claim_ids": ["C1"]},
+                   "risk_analysis": {"text": "No risk claims were verified.", "claim_ids": ["C1"]},
+                   "recommendations": [{"text": "Keep investing in online growth.", "claim_ids": ["C1"]}]}
         else:                                # recommendations
             out = {"recommendations": [{"text": "Keep investing in online growth.", "based_on": ["C2"]}]}
         return "```json\n" + json.dumps(out) + "\n```", 100, 20
@@ -65,7 +73,7 @@ def test_extractive_run_end_to_end(library):
     assert rep["verification"]["verdict"] == "PASS"
     assert rep["metrics_table"] and rep["references"]
     assert rep["recommendations"]["source"] == "heuristic"
-    assert any("Demo mode" in l for l in rep["limitations"])
+    assert any("Deterministic mode" in l for l in rep["limitations"])
     agents = [e["agent"] for e in research.events(rid)]
     assert agents[0] == "planner" and sum(a.startswith("researcher:") for a in agents) == 8
     for c in [c for items in rep["findings"].values() for c in items]:     # every finding cites evidence
@@ -110,14 +118,37 @@ def test_retry_budget_is_respected(library, fake_llm, monkeypatch):
     assert all("9,999.9" not in c["text"] for items in rep["findings"].values() for c in items)
 
 
-def test_failed_llm_marks_run_failed(library):
+def test_failing_llm_falls_back_visibly(library):
     class Broken(FakeLLM):
         def complete(self, system, user):
-            raise llm_mod.LLMError("provider down")
-    llm_mod.set_llm_override(Broken())
+            self.calls.append((system, user))
+            raise llm_mod.LLMError("provider returned garbage")
+    b = Broken()
+    llm_mod.set_llm_override(b)
     try:
         rid = research.run_sync(ResearchRequest(query="Northwind revenue"))
     finally:
         llm_mod.set_llm_override(None)
     run = research.get_run(rid)
-    assert run["status"] == "failed" and "provider down" in run["error"]
+    assert run["status"] == "completed" and run["mode"] == "llm"
+    ex = run["report"]["execution"]
+    assert ex["stages"]["planner"] == "rule_fallback" and ex["stages"]["analyst"] == "rule_fallback"
+    assert ex["stages"]["reporter"] == "rule_fallback" and ex["fallbacks"]
+    assert run["report"]["limitations"][0].startswith("LLM mode, but these stages fell back")
+    assert run["tokens"] == 0                                   # no call succeeded
+
+
+def test_unreachable_provider_trips_circuit_breaker(library):
+    class Down(FakeLLM):
+        def complete(self, system, user):
+            self.calls.append((system, user))
+            raise llm_mod.LLMError("Cannot connect to Ollama at http://localhost:11434")
+    d = Down()
+    llm_mod.set_llm_override(d)
+    try:
+        rid = research.run_sync(ResearchRequest(query="Compare Northwind and Aurora risks"))
+    finally:
+        llm_mod.set_llm_override(None)
+    assert len(d.calls) == 1                                   # planner tried once; later stages skipped the LLM
+    assert any("LLM provider unreachable" in e["message"] for e in research.events(rid))
+    assert research.get_run(rid)["report"]["execution"]["llm_unavailable_reason"]

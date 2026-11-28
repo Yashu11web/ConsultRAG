@@ -191,13 +191,25 @@ class OllamaProvider(LLMProvider):
             # "token repeat limit reached"; schema-constrained output did not.
             payload["format"] = schema if schema else "json"
         url = f"{self.base_url}/api/chat"
+        for attempt in (1, 2):
+            r = self._post(url, payload)
+            # Ollama restarts a crashed model runner; one retry covers that transient failure
+            if r.status_code == 500 and attempt == 1 and "unexpectedly stopped" in r.text:
+                time.sleep(2)
+                continue
+            break
+        return self._parse(r)
+
+    def _post(self, url: str, payload: dict) -> httpx.Response:
         try:
-            r = httpx.post(url, json=payload, timeout=self.timeout)    # deliberately no auth headers
+            return httpx.post(url, json=payload, timeout=self.timeout)    # deliberately no auth headers
         except httpx.TimeoutException as exc:
             raise LLMError(f"Ollama did not respond within {self.timeout:.0f}s ({url}, model {self.model}).") from exc
         except (httpx.HTTPError, httpx.InvalidURL) as exc:
             raise LLMError(f"Cannot connect to Ollama at {self.base_url} — is `ollama serve` running? "
                            f"({type(exc).__name__})") from exc
+
+    def _parse(self, r: httpx.Response) -> tuple[str, int, int]:
         if r.status_code >= 400:
             try:
                 detail = str(r.json().get("error", ""))[:300]

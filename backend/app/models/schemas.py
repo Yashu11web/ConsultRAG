@@ -120,6 +120,8 @@ class ClaimCheck(BaseModel):
     method: str                           # which check decided it
     score: float | None = None
     reason: str
+    llm_verdict: Literal["supported", "unsupported", "insufficient"] | None = None   # LLM critique, if run
+    llm_reason: str | None = None
 
 
 class Verification(BaseModel):
@@ -130,6 +132,7 @@ class Verification(BaseModel):
     checks: list[ClaimCheck]
     retry_task_ids: list[str] = Field(default_factory=list)
     attempt: int = 0
+    llm_critique: dict | None = None      # {"status": ok|failed|skipped, "checked": n, "downgraded": n, "note": str}
 
 
 # ---------------------------------------------------------------- API
@@ -200,3 +203,32 @@ class LLMFinding(BaseModel):
 class LLMAnalysis(BaseModel):
     metrics: list[LLMMetric] = Field(default_factory=list, max_length=20)
     findings: list[LLMFinding] = Field(default_factory=list, max_length=16)
+
+
+class LLMCritiqueItem(BaseModel):
+    claim_id: str = Field(max_length=12)
+    verdict: Literal["supported", "unsupported", "insufficient"]
+    reason: str = Field(default="", max_length=200)
+
+
+class LLMCritique(BaseModel):
+    results: list[LLMCritiqueItem] = Field(default_factory=list, max_length=60)
+
+
+class LLMSection(BaseModel):
+    text: str = Field(max_length=1500)
+    claim_ids: list[str] = Field(default_factory=list, max_length=12)
+
+
+class LLMCompanySection(LLMSection):
+    company: str = Field(max_length=120)
+
+
+class LLMReport(BaseModel):
+    executive_summary: LLMSection
+    company_comparison: list[LLMCompanySection] = Field(min_length=1, max_length=12)
+    revenue_profitability: LLMSection
+    risk_analysis: LLMSection
+    growth_strategies: LLMSection | None = None
+    key_insights: list[LLMSection] = Field(default_factory=list, max_length=6)
+    recommendations: list[LLMSection] = Field(default_factory=list, max_length=6)

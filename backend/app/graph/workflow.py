@@ -46,6 +46,7 @@ class ResearchState(TypedDict, total=False):
     plan: dict
     evidence: Annotated[list[dict], operator.add]
     retrieval_ms: Annotated[list[float], operator.add]
+    research_log: Annotated[list[dict], operator.add]
     analysis: dict
     verification: dict
     attempt: int
@@ -74,7 +75,24 @@ def usage_for(run_id: str) -> Usage:
         return _usage.setdefault(run_id, Usage())
 
 
+# per-run circuit breaker: once the provider is unreachable or timing out, later stages skip
+# the LLM at once instead of each waiting for a timeout
+_broken: dict[str, str] = {}
+
+
+def llm_for(run_id: str):
+    return None if run_id in _broken else get_llm()
+
+
+def note_llm_failure(run_id: str, reason: str) -> None:
+    if run_id not in _broken and any(k in reason for k in ("Cannot connect", "did not respond", "ConnectError")):
+        _broken[run_id] = reason
+        db.add_event(run_id, "system", "info", "LLM provider unreachable — remaining stages use deterministic "
+                     "methods for this run", {"reason": reason[:300]})
+
+
 def pop_usage(run_id: str) -> Usage:
+    _broken.pop(run_id, None)
     with _usage_lock:
         return _usage.pop(run_id, Usage())
 
@@ -131,12 +149,13 @@ def planner_node(state: ResearchState) -> dict:
     cfg = state["config"]
     s = get_settings()
     companies, years, unknown = _library(cfg)
-    llm = get_llm()
+    llm = llm_for(run_id)
     if llm:
         try:
             draft = planner.plan_llm(llm, usage_for(run_id), query, companies, years, _mentioned_years(years))
         except (LLMError, ValidationError, ValueError) as exc:
             reason = f"{type(exc).__name__}: {str(exc).splitlines()[0][:200]}"
+            note_llm_failure(run_id, reason)
             db.add_event(run_id, "planner", "info",
                          "LLM plan was unusable — using the rule-based planner instead", {"reason": reason})
             draft = planner.plan_extractive(query, companies, years).model_copy(
@@ -203,7 +222,7 @@ def researcher_node(inp: ResearcherInput) -> dict:
                  f"{'Retrying with a wider search' if inp['retry'] else 'Searching'}: "
                  f"{task.company or 'all companies'} — {task.topic} (batch {inp.get('batch', 1)})")
     s = get_settings()
-    llm = get_llm()
+    llm = llm_for(run_id)
     trace: list[dict] = []
     if llm and s.researcher_llm_rounds > 0:
         allowed = cfg.get("companies") or sorted({r["company"] for r in db.rows(
@@ -214,6 +233,7 @@ def researcher_node(inp: ResearcherInput) -> dict:
             allowed_companies=allowed, max_rounds=s.researcher_llm_rounds, extra=s.researcher_extra_passages)
         for r in trace:                       # one event per LLM decision, with what Python then executed
             if r.get("error"):
+                note_llm_failure(run_id, r["error"])
                 msg = f"LLM review failed ({r['error']}) — kept baseline evidence"
             elif not r["actions"]:
                 msg = f"LLM review round {r['round']}: evidence judged {r['assessment']}"
@@ -241,7 +261,10 @@ def researcher_node(inp: ResearcherInput) -> dict:
                   "baseline_passages": sum(e.retrieved_by == "baseline" for e in ev),
                   "llm_tool_passages": sum(e.retrieved_by not in (None, "baseline") for e in ev),
                   "llm_trace": trace})
-    return {"evidence": [e.model_dump() for e in ev], "retrieval_ms": [info.latency_ms]}
+    src = "rule" if not (llm and s.researcher_llm_rounds > 0) else \
+        ("rule_fallback" if trace and trace[0].get("error") else "llm")
+    return {"evidence": [e.model_dump() for e in ev], "retrieval_ms": [info.latency_ms],
+            "research_log": [{"task_id": task.task_id, "retry": inp["retry"], "source": src}]}
 
 
 def analyst_node(state: ResearchState) -> dict:
@@ -249,7 +272,7 @@ def analyst_node(state: ResearchState) -> dict:
     plan = ResearchPlan.model_validate(state["plan"])
     evidence = [Evidence.model_validate(e) for e in state.get("evidence", [])]
     db.add_event(run_id, "analyst", "running", f"Analysing {len(evidence)} evidence passages")
-    llm = get_llm()
+    llm = llm_for(run_id)
     if llm:
         feedback = ""
         if state.get("verification") and state.get("analysis"):
@@ -263,6 +286,7 @@ def analyst_node(state: ResearchState) -> dict:
                                     s.analyst_evidence_per_task, s.analyst_evidence_chars)
         except (LLMError, ValidationError) as exc:
             reason = f"{type(exc).__name__}: {str(exc).splitlines()[0][:200]}"
+            note_llm_failure(run_id, reason)
             db.add_event(run_id, "analyst", "info", "LLM analysis was unusable — using deterministic analysis",
                          {"reason": reason})
             a = analyst.analyze_extractive(plan, evidence).model_copy(update={"source": "rule_fallback",
@@ -288,15 +312,25 @@ def verifier_node(state: ResearchState) -> dict:
     a = Analysis.model_validate(state["analysis"])
     evidence = [Evidence.model_validate(e) for e in state.get("evidence", [])]
     db.add_event(run_id, "verifier", "running", f"Checking {len(a.claims)} claims against cited evidence")
-    llm = get_llm()
+    llm = llm_for(run_id)
     v = verifier.verify(a, evidence, [t.task_id for t in plan.tasks], attempt, llm,
-                        usage_for(run_id) if llm else None)
+                        usage_for(run_id) if llm else None, get_settings().verifier_llm_scope)
     will_retry = v.verdict == "FAIL" and attempt < get_settings().max_verification_retries and v.retry_task_ids
     msg = f"{v.verdict}: {v.supported}/{v.checked} claims supported"
+    if v.llm_critique and v.llm_critique["status"] == "failed":
+        note_llm_failure(run_id, v.llm_critique["note"])
+    if v.llm_critique:
+        c = v.llm_critique
+        msg += {"ok": f" (deterministic checks + LLM critique of {c['checked']} claim(s), {c['downgraded']} downgraded)",
+                "skipped": " (deterministic checks; LLM critique skipped)",
+                "failed": " (deterministic checks only — LLM critique failed)"}[c["status"]]
+    else:
+        msg += " (deterministic checks)"
     if will_retry:
         msg += f" — sending tasks {', '.join(v.retry_task_ids)} back for more research"
     db.add_event(run_id, "verifier", "completed" if v.verdict == "PASS" else "info", msg,
                  {"verdict": v.verdict, "flagged": [c.model_dump() for c in v.checks if not c.supported],
+                  "llm_critique": v.llm_critique,
                   "retry_task_ids": v.retry_task_ids if will_retry else []})
     queue = [{"task": t.model_dump(), "retry": True} for t in plan.tasks if t.task_id in v.retry_task_ids] \
         if will_retry else []
@@ -310,16 +344,48 @@ def route_after_verify(state: ResearchState):
 def reporter_node(state: ResearchState) -> dict:
     run_id = state["run_id"]
     db.add_event(run_id, "reporter", "running", "Writing the report from verified claims")
-    llm = get_llm()
+    llm = llm_for(run_id)
+    plan = ResearchPlan.model_validate(state["plan"])
+    a = Analysis.model_validate(state["analysis"])
+    v = Verification.model_validate(state["verification"])
     r = reporter.build_report(
-        state["query"], ResearchPlan.model_validate(state["plan"]), Analysis.model_validate(state["analysis"]),
-        Verification.model_validate(state["verification"]),
-        [Evidence.model_validate(e) for e in state.get("evidence", [])],
+        state["query"], plan, a, v, [Evidence.model_validate(e) for e in state.get("evidence", [])],
         state["mode"], state["config"]["retrieval"], llm, usage_for(run_id) if llm else None)
+    if r["narrative"]["source"] == "template_fallback":
+        note_llm_failure(run_id, r["narrative"]["note"])
+    r["execution"] = ex = execution_summary(state, plan, a, v, r)
+    if state["mode"] == "llm" and ex["fallbacks"]:
+        r["limitations"].insert(0, "LLM mode, but these stages fell back to deterministic methods: "
+                                   + ", ".join(ex["fallbacks"]) + " (see Agent Monitor events).")
+    who = {"llm": "LLM-written sections (guarded)", "template": "template sections",
+           "template_fallback": "template sections (LLM fallback)"}[r["narrative"]["source"]]
     db.add_event(run_id, "reporter", "completed",
-                 f"Report ready: {sum(len(v) for v in r['findings'].values())} findings, "
-                 f"{len(r['references'])} references")
+                 f"Report ready with {who}: {sum(len(x) for x in r['findings'].values())} verified findings, "
+                 f"{len(r['references'])} references"
+                 + (f"; {len(r['narrative']['rejected'])} LLM section(s) rejected by the guard"
+                    if r["narrative"]["rejected"] else ""),
+                 {"narrative_source": r["narrative"]["source"], "rejected": r["narrative"]["rejected"]})
     return {"report": r}
+
+
+def execution_summary(state, plan: ResearchPlan, a: Analysis, v: Verification, r: dict) -> dict:
+    """Which stages actually used the LLM in this run — shown on the report, never assumed."""
+    log = [x for x in state.get("research_log", []) if not x["retry"]]
+    llm_tasks = sum(x["source"] == "llm" for x in log)
+    research = "rule" if all(x["source"] == "rule" for x in log) else (
+        "llm" if llm_tasks == len(log) else ("rule_fallback" if llm_tasks == 0 else "partial"))
+    crit = v.llm_critique["status"] if v.llm_critique else None
+    stages = {
+        "planner": plan.planner_source,
+        "researcher": research,
+        "analyst": a.source,
+        "verifier": {None: "rule", "ok": "rule+llm", "skipped": "rule", "failed": "rule_fallback"}[crit],
+        "reporter": {"llm": "llm", "template": "rule", "template_fallback": "rule_fallback"}[r["narrative"]["source"]],
+    }
+    return {"mode": state["mode"], "llm": (state["config"].get("llm") if isinstance(state["config"], dict) else None),
+            "stages": stages, "research_tasks_with_llm": f"{llm_tasks}/{len(log)}",
+            "llm_unavailable_reason": _broken.get(state["run_id"]),
+            "fallbacks": [k for k, x in stages.items() if x in ("rule_fallback", "partial")]}
 
 
 def build_graph():
@@ -355,7 +421,7 @@ def run_graph(run_id: str, query: str, config: dict, mode: str) -> dict[str, Any
     t0 = time.perf_counter()
     batches = math.ceil(s.max_research_tasks / s.max_parallel_researchers)
     final = graph().invoke({"run_id": run_id, "query": query, "config": config, "mode": mode,
-                            "evidence": [], "retrieval_ms": []},
+                            "evidence": [], "retrieval_ms": [], "research_log": []},
                            {"recursion_limit": 12 + 2 * (batches + 1) * (s.max_verification_retries + 1) + 6,
                             "max_concurrency": s.max_parallel_researchers})
     final["latency_ms"] = (time.perf_counter() - t0) * 1000

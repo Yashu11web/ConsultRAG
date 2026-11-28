@@ -357,3 +357,25 @@ def test_status_endpoint_never_exposes_key(library, monkeypatch):
         r = c.get("/api/llm/status")
         assert r.status_code == 200 and "sk-secret-999" not in r.text
         assert r.json()["provider"] == "anthropic" and r.json()["health"]["checked"] is False
+
+
+def test_runner_crash_is_retried_once(monkeypatch):
+    calls = []
+
+    def post(url, **kw):
+        calls.append(1)
+        req = httpx.Request("POST", url)
+        if len(calls) == 1:
+            return httpx.Response(500, json={"error": "model runner has unexpectedly stopped"}, request=req)
+        return httpx.Response(200, json=OK_BODY, request=req)
+    monkeypatch.setattr(llm_mod.httpx, "post", post)
+    monkeypatch.setattr(llm_mod.time, "sleep", lambda s: None)
+    assert provider().complete_json("s", "u") == {"answer": 5} and len(calls) == 2
+
+
+def test_runner_crash_twice_is_an_error(monkeypatch):
+    monkeypatch.setattr(llm_mod.httpx, "post", lambda url, **kw: httpx.Response(
+        500, json={"error": "model runner has unexpectedly stopped"}, request=httpx.Request("POST", url)))
+    monkeypatch.setattr(llm_mod.time, "sleep", lambda s: None)
+    with pytest.raises(LLMError, match="unexpectedly stopped"):
+        provider().complete("s", "u")
