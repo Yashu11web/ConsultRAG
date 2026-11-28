@@ -28,13 +28,14 @@ from typing import Annotated, Any, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Send
+from pydantic import ValidationError
 
 from app.agents import analyst, planner, reporter, researcher, verifier
 from app.agents.common import fy_int
 from app.config import get_settings
 from app.database import db
 from app.models.schemas import Analysis, Evidence, ResearchPlan, ResearchTask, Verification
-from app.services.llm import Usage, get_llm
+from app.services.llm import LLMError, Usage, get_llm
 
 
 class ResearchState(TypedDict, total=False):
@@ -100,6 +101,24 @@ def _library(config: dict) -> tuple[list[str], list[str], list[str]]:
     return companies, years, unknown
 
 
+def _scope_docs(config: dict) -> list[dict]:
+    rows = db.rows("SELECT id, name, company, financial_year FROM documents WHERE status='indexed'")
+    if config.get("document_ids"):
+        rows = [r for r in rows if r["id"] in config["document_ids"]]
+    if config.get("report_years"):
+        rows = [r for r in rows if r["financial_year"] in config["report_years"]]
+    return rows
+
+
+def _mentioned_years(report_years: list[str]) -> list[str]:
+    """Years mentioned in indexed passages up to the latest report year (no outlook targets)."""
+    latest = max((fy_int(y) for y in report_years), default=None)
+    seen = set()
+    for r in db.rows("SELECT DISTINCT fiscal_years FROM chunks WHERE fiscal_years IS NOT NULL AND fiscal_years != ''"):
+        seen.update(r["fiscal_years"].split(","))
+    return sorted((y for y in seen if latest is None or fy_int(y) <= latest), key=fy_int)
+
+
 def _item(state, task: dict, retry: bool, batch: int) -> dict:
     return {"run_id": state["run_id"], "query": state["query"], "config": state["config"],
             "task": task, "retry": retry, "batch": batch}
@@ -114,22 +133,33 @@ def planner_node(state: ResearchState) -> dict:
     companies, years, unknown = _library(cfg)
     llm = get_llm()
     if llm:
-        draft = planner.plan_llm(llm, usage_for(run_id), query, companies, years)
+        try:
+            draft = planner.plan_llm(llm, usage_for(run_id), query, companies, years, _mentioned_years(years))
+        except (LLMError, ValidationError, ValueError) as exc:
+            reason = f"{type(exc).__name__}: {str(exc).splitlines()[0][:200]}"
+            db.add_event(run_id, "planner", "info",
+                         "LLM plan was unusable — using the rule-based planner instead", {"reason": reason})
+            draft = planner.plan_extractive(query, companies, years).model_copy(
+                update={"planner_source": "rule_fallback", "planner_note": reason})
     else:
         draft = planner.plan_extractive(query, companies, years)
     plan = planner.finalize_plan(draft, companies, s.max_research_tasks, cfg.get("financial_years"),
                                  cfg.get("report_years"), unknown)
+    plan = planner.attach_scope(plan, _scope_docs(cfg), cfg)
     if not plan.tasks:
         reasons = "; ".join(f"{t.company or 'all'} / {t.topic}: {t.reason}" for t in plan.skipped_tasks)
         raise ValueError(f"No research task could be run. {reasons}")
     batches = math.ceil(len(plan.tasks) / s.max_parallel_researchers)
-    msg = (f"Created {len(plan.tasks)} research task(s)"
+    who = {"llm": "LLM planner", "rule": "Rule-based planner", "rule_fallback": "Rule-based planner (LLM fallback)"}
+    msg = (f"{who[plan.planner_source]}: {plan.query_type} question → {len(plan.tasks)} research task(s)"
            + (f" across {len(plan.companies)} companies" if plan.companies else "")
            + f" in {batches} batch(es) of up to {s.max_parallel_researchers}")
     if plan.financial_years:
         msg += f"; target years {', '.join(plan.financial_years)} ({plan.year_source})"
     db.add_event(run_id, "planner", "completed", msg,
-                 {"tasks": [t.model_dump() for t in plan.tasks], "topics": plan.topics,
+                 {"planner_source": plan.planner_source, "planner_note": plan.planner_note,
+                  "objective": plan.objective, "query_type": plan.query_type,
+                  "tasks": [t.model_dump() for t in plan.tasks], "topics": plan.topics,
                   "companies": plan.companies, "is_comparison": plan.is_comparison,
                   "financial_years": plan.financial_years, "year_source": plan.year_source,
                   "report_years": plan.report_years, "batches": batches,

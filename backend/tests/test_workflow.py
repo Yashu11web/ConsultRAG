@@ -22,8 +22,9 @@ class FakeLLM(llm_mod.LLMProvider):
     def complete(self, system, user):
         self.calls.append((system, user))
         if system.startswith("You are the planning agent"):
-            out = {"companies": ["Northwind Retail Group", "Made Up Corp"], "financial_years": [], "topics": ["financial performance"],
-                   "is_comparison": False, "tasks": [
+            out = {"objective": "Assess Northwind's financial performance", "query_type": "factual",
+                   "companies": ["Northwind Retail Group", "Made Up Corp"], "financial_years": [], "topics": ["financial performance"],
+                   "tasks": [
                        {"task_id": "A", "query": "Northwind revenue net income", "topic": "financial performance",
                         "company": "Northwind Retail Group"},
                        {"task_id": "B", "query": "Northwind principal risks", "topic": "risks",

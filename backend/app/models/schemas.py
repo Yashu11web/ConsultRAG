@@ -33,6 +33,9 @@ class ResearchTask(BaseModel):
     # Target fiscal years of the figures this task looks for (canonical "FY2024").
     # Used as a chunk-level "mentions this year" filter for financial tasks.
     financial_years: list[str] = Field(default_factory=list)
+    evidence_types: list[str] = Field(default_factory=list)   # e.g. financial_metrics, risk_factors
+    documents: list[str] = Field(default_factory=list)        # documents in scope for this task (names)
+    filters: dict = Field(default_factory=dict)               # metadata filters the researcher will apply
 
 
 class SkippedTask(BaseModel):
@@ -42,6 +45,10 @@ class SkippedTask(BaseModel):
 
 
 class ResearchPlan(BaseModel):
+    objective: str = ""
+    query_type: Literal["factual", "comparative", "analytical"] = "factual"
+    planner_source: Literal["llm", "rule", "rule_fallback"] = "rule"   # who produced the plan
+    planner_note: str = ""                                              # e.g. why the LLM plan was rejected
     companies: list[str] = Field(default_factory=list)
     financial_years: list[str] = Field(default_factory=list)   # figure-level target years
     year_source: Literal["user", "query", "none"] = "none"
@@ -140,3 +147,28 @@ class ResearchRequest(BaseModel):
 class DocumentMetaUpdate(BaseModel):
     company: str | None = None
     financial_year: str | None = None          # the document's REPORTING year (e.g. FY2025 annual report)
+
+
+# ---------------------------------------------------------------- LLM output contracts
+# Small, bounded schemas: they are sent to Ollama as JSON Schema (`format`) so a local
+# model's decoding is constrained, then validated again here.
+EVIDENCE_TYPES = Literal["financial_metrics", "narrative", "risk_factors", "strategy", "operations",
+                         "market_context"]
+
+
+class LLMPlanTask(BaseModel):
+    company: str | None = None
+    topic: str = Field(max_length=60)
+    query: str = Field(max_length=300)
+    evidence_types: list[EVIDENCE_TYPES] = Field(default_factory=list, max_length=3)
+
+
+class LLMPlan(BaseModel):
+    objective: str = Field(max_length=300)
+    query_type: Literal["factual", "comparative", "analytical"]
+    # Generous sanity bounds only — the real, configurable limit is MAX_RESEARCH_TASKS,
+    # applied later with skipped tasks reported (a tight bound here would silently cap plans).
+    companies: list[str] = Field(default_factory=list, max_length=50)
+    financial_years: list[str] = Field(default_factory=list, max_length=20)
+    topics: list[str] = Field(default_factory=list, max_length=50)
+    tasks: list[LLMPlanTask] = Field(min_length=1, max_length=100)

@@ -48,3 +48,13 @@ def test_live_thinking_not_returned():
     p = llm_mod.OllamaProvider(MODEL, "", URL, 300, 512, num_ctx=4096, temperature=0.0, think=None)
     text, _, _ = p.complete("Answer with one word.", "Capital of France?")
     assert "<think>" not in text and text.strip()
+
+
+def test_live_llm_planner_produces_valid_scoped_plan():
+    from app.agents import planner
+    cos = ["Northwind Retail Group", "Aurora Logistics Ltd", "Cobalt Energy Corp"]
+    p = llm_mod.OllamaProvider(MODEL, "", URL, 300, 1024, num_ctx=4096, temperature=0.0, think=False)
+    draft = planner.plan_llm(p, llm_mod.Usage(), "What are Cobalt Energy's principal risks?", cos, ["FY2025"])
+    plan = planner.finalize_plan(draft, cos, 24)
+    assert plan.planner_source == "llm" and plan.tasks
+    assert {t.company for t in plan.tasks} == {"Cobalt Energy Corp"}      # never an unrestricted task

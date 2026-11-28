@@ -122,8 +122,9 @@ def test_llm_planner_has_no_hard_coded_ten_task_cap():
              for i in range(14)]
 
     class P:
-        def complete_json(self, system, user, usage=None):
-            return {"companies": ["Northwind Retail Group"], "topics": [t["topic"] for t in tasks],
+        def complete_json(self, system, user, usage=None, schema=None):
+            return {"objective": "deep dive", "query_type": "analytical",
+                    "companies": ["Northwind Retail Group"], "topics": [t["topic"] for t in tasks],
                     "tasks": tasks, "financial_years": ["2023-24"]}
     draft = planner.plan_llm(P(), None, "deep dive", COS, ["FY2025"])
     plan = planner.finalize_plan(draft, COS, max_tasks=12)
