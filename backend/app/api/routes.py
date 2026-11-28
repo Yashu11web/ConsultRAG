@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from typing import Literal
 import json
 
 from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
@@ -275,6 +276,8 @@ class EvalRequest(BaseModel):
     dataset: str = "consultrag_eval.json"
     top_k: int = Field(default=3, ge=1, le=20)
     include_pipeline: bool = True
+    modes: list[Literal["deterministic", "llm"]] | None = None     # pipelines to evaluate (default deterministic)
+    question_ids: list[str] | None = None
 
 
 @router.get("/evaluation/datasets")
@@ -285,7 +288,10 @@ def eval_datasets():
 @router.post("/evaluation/run")
 async def eval_run(req: EvalRequest):
     try:
-        return await asyncio.to_thread(runner.run_evaluation, req.dataset, req.top_k, req.include_pipeline)
+        if req.modes and "llm" in req.modes and research.current_mode() != "llm":
+            raise HTTPException(400, "LLM pipeline evaluation requested but no LLM provider is configured")
+        return await asyncio.to_thread(runner.run_evaluation, req.dataset, req.top_k, req.include_pipeline,
+                                       req.modes, req.question_ids)
     except FileNotFoundError:
         raise HTTPException(404, "Dataset not found")
     except ValueError as e:

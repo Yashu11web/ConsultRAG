@@ -16,12 +16,22 @@ def test_gold_fact_scoring_distinguishes_correct_contradicted_absent():
 def test_full_evaluation_reports_both_kinds_separately(library):
     r = run_evaluation(top_k=3, include_pipeline=True)
     s = r["summary"]
-    assert set(STRATEGIES) <= set(s) and "multi_agent" in s          # retrieval benchmarks preserved
+    assert set(STRATEGIES) <= set(s) and "multi_agent_deterministic" in s     # retrieval benchmarks preserved
     for k in STRATEGIES:
-        assert s[k]["verifier_pass_rate"] is None and s[k]["gold_fact_accuracy"] is None
-    ma = s["multi_agent"]
+        assert "verifier_pass_rate" not in s[k] and 0 <= s[k]["precision_at_k"] <= 1
+    ma = s["multi_agent_deterministic"]
     assert 0 <= ma["verifier_pass_rate"] <= 1 and 0 <= ma["gold_fact_accuracy"] <= 1
-    assert ma["gold_facts"]["total"] == 9
-    assert r["metric_kind"]["verifier_pass_rate"] == "self_check"
-    assert r["metric_kind"]["gold_fact_accuracy"] == "independent"
-    assert "faithfulness" not in ma
+    assert ma["gold_facts"]["total"] == 9 and ma["cost_usd"] == 0.0 and ma["tokens"] == 0
+    assert ma["llm_critique_support_rate"] is None                           # no LLM judge in deterministic mode
+    kind = r["metric_kind"]
+    assert kind["verifier_pass_rate"] == "self_check" and kind["gold_fact_accuracy"] == "ground_truth"
+    assert kind["llm_critique_support_rate"] == "llm_judge" and kind["deterministic_pass_rate"] == "automated_deterministic"
+    assert "faithfulness" not in ma and "manual" in r["notes"]
+
+
+def test_question_subset_and_cli_markdown(library):
+    from app.evaluation.cli import to_markdown
+    r = run_evaluation(top_k=3, include_pipeline=False, question_ids=["q01", "q04"])
+    assert r["questions"] == 2 and r["question_ids"] == ["q01", "q04"] and r["modes"] == []
+    md = to_markdown(r)
+    assert "ground_truth" in md and "| dense | 2 |" in md
